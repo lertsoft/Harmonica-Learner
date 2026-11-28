@@ -75,4 +75,29 @@ final class SongLinkImportServiceTests: XCTestCase {
             XCTAssertEqual(error, .licensedServiceRequired(.spotify))
         }
     }
+
+    func testRejectsHTTPAndPrivateDirectAudioLinks() {
+        XCTAssertThrowsError(try SongLinkDescriptor.parse("http://example.com/song.mp3")) { error in
+            XCTAssertEqual(error as? SongLinkImportError, .httpsRequired)
+        }
+        XCTAssertThrowsError(try SongLinkDescriptor.parse("https://localhost/song.mp3")) { error in
+            XCTAssertEqual(error as? SongLinkImportError, .invalidLink)
+        }
+        XCTAssertThrowsError(try SongLinkDescriptor.parse("https://192.168.1.10/song.mp3")) { error in
+            XCTAssertEqual(error as? SongLinkImportError, .invalidLink)
+        }
+    }
+
+    func testFloatingPointBoundaryDoesNotCreatePhantomChord() {
+        let events = [
+            HarmonicaNoteEvent(note: "C5", duration: 0.1, hole: "4B", startTime: 0.0),
+            HarmonicaNoteEvent(note: "D5", duration: 0.2, hole: "4D", startTime: 0.1),
+            HarmonicaNoteEvent(note: "E5", duration: 0.3, hole: "5B", startTime: 0.3)
+        ]
+
+        let arrangement = SongLinkImportService.arrange(events: events, layout: .diatonicC)
+
+        XCTAssertEqual(arrangement.summary.detectedChordCount, 0)
+        XCTAssertEqual(arrangement.notes.map(\.note), ["C5", "D5", "E5"])
+    }
 }

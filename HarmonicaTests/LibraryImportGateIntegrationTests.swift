@@ -5,7 +5,7 @@ import XCTest
 
 final class LibraryImportGateIntegrationTests: XCTestCase {
     @MainActor
-    func testFifthSavedLibrarySongLocksFurtherImportsUntilPurchase() async throws {
+    func testMixedImportsShareFiveSongAllowanceAndUnlockSixth() async throws {
         let suite = "LibraryImportGateIntegrationTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -26,30 +26,47 @@ final class LibraryImportGateIntegrationTests: XCTestCase {
 
         for count in 1...LibraryImportAllowance.freeSongCount {
             let saved = expectation(description: "Saved library song \(count)")
-            let observation = model.$successfulMusicLibraryImports
+            let observation = model.$successfulSongImports
                 .filter { $0 == count }
                 .first()
                 .sink { _ in saved.fulfill() }
-            model.importSong(from: audioURL, titleOverride: "Song \(count)", source: .musicLibrary)
+            model.importSong(from: audioURL, titleOverride: "Song \(count)", source: count.isMultiple(of: 2) ? .musicLibrary : .importedSong)
             await fulfillment(of: [saved], timeout: 10)
             observation.cancel()
         }
 
         XCTAssertEqual(store.loadAll().count, 5)
-        model.importSong(from: audioURL, titleOverride: "Blocked", source: .musicLibrary)
+        XCTAssertFalse(model.requiresImportUnlock, "The fifth import must remain usable")
+        XCTAssertNotNil(model.selectedSong)
+        model.importSong(from: audioURL, titleOverride: "Blocked", source: .importedSong)
+        XCTAssertTrue(model.requiresImportUnlock)
+        model.requiresImportUnlock = false
+        model.importSong(fromLink: "https://example.com/song.mp3")
+        XCTAssertTrue(model.requiresImportUnlock)
+        XCTAssertFalse(model.isImportingSong)
+        model.requiresImportUnlock = false
+        try await model.startSongRecording(title: "Blocked recording")
+        XCTAssertTrue(model.requiresImportUnlock)
+        XCTAssertFalse(model.isRecordingSong)
         XCTAssertEqual(store.loadAll().count, 5)
-        XCTAssertEqual(model.successfulMusicLibraryImports, 5)
+        XCTAssertEqual(model.successfulSongImports, 5)
+
+        // Deleting an import and relaunching cannot reset the free allowance.
+        try model.deleteSelectedRecording()
+        let relaunched = PracticeViewModel(recordingStore: store, libraryImportAllowance: allowance, enableAudioBindings: false)
+        XCTAssertEqual(relaunched.successfulSongImports, 5)
+        XCTAssertFalse(relaunched.authorizeSongImport())
 
         model.hasFullAccess = true
         let unlocked = expectation(description: "Saved song after purchase")
-        let observation = model.$successfulMusicLibraryImports
+        let observation = model.$successfulSongImports
             .filter { $0 == 6 }
             .first()
             .sink { _ in unlocked.fulfill() }
         model.importSong(from: audioURL, titleOverride: "Unlocked", source: .musicLibrary)
         await fulfillment(of: [unlocked], timeout: 10)
         observation.cancel()
-        XCTAssertEqual(store.loadAll().count, 6)
+        XCTAssertEqual(store.loadAll().count, 5)
     }
 
     private func makeToneFile() throws -> URL {

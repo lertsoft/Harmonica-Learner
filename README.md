@@ -55,8 +55,8 @@ Includes 7 bundled songs ranging from fundamentals to blues:
 - **Draggable controls panel** — Swipe-down to dismiss the controls panel; tap to bring it back.
 - **Adaptive layouts** — Scroll-safe phone layouts, compact landscape controls, two-column wide-screen practice, and Dynamic Type support keep controls usable without clipping or overlap.
 - **Onboarding flow** — Four first-launch tooltips guide users through the Song Library, harmonica tabs, Practice Style, and Start Practice. Each tooltip uses an anchored caret and consistent primary action, and Practice Setup can reopen the tour.
-- **Music Library trial** — Five successfully saved Music Library songs are included. The fifth opens a full-screen, one-time purchase gate with Restore Purchase. Cancelled or failed imports do not count; deleting a song does not reset the allowance.
-- **Review request** — A visible review call to action can appear after a saved Freestyle session, a successful song import, or a completed guided practice. Each meaningful success is offered at most once per app version; accepting suppresses later offers for that version, and StoreKit still controls whether the system prompt appears.
+- **Free song imports** — Five successfully saved songs across Files, Music Library, recordings, and supported links are included. Further imports require a one-time purchase with Restore Purchase; saved songs and practice remain available for free. Cancelled or failed imports do not count; deleting a song does not reset the allowance.
+- **Review request** — Harmonica can ask StoreKit for a review after a saved Freestyle session, a successful song import, or a completed guided practice. The app requests a review at most once per version, and StoreKit decides whether to show the system prompt.
 
 ---
 
@@ -162,7 +162,7 @@ The microphone UI journey accepts the native permission prompt and verifies star
 
 Create a **non-consumable** in-app purchase in App Store Connect with product ID `com.kosukobo.Harmonica.fullunlock`, set its price and availability, and submit it with the app. The unlock screen uses StoreKit's localized price and verified current entitlements; purchases can be restored from the same screen. Until that product is configured and available, the purchase button cannot complete a transaction. Test purchase and restore with a StoreKit test configuration or Sandbox account before release.
 
-The shared Xcode Run scheme uses `HarmonicaTests/FullAccess.storekit` for local StoreKit testing. Its `4.99` price is a simulator placeholder, not the App Store price. The file stays out of the release app bundle. Builds launched outside that scheme need the App Store Connect product or a Sandbox setup.
+The shared Xcode Run scheme uses `HarmonicaTests/FullAccess.storekit` for local StoreKit testing. Its `5.00` price is a simulator placeholder, not the App Store price. The file stays out of the release app bundle. Builds launched outside that scheme need the App Store Connect product or a Sandbox setup.
 
 ---
 

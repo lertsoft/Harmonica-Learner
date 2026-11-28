@@ -14,7 +14,12 @@ struct ControlsView: View {
     let onPrimaryAction: () -> Void
     let onToggleFreestylePlayback: () -> Void
     let onRemoveFreestyleAudio: () -> Void
+    let onDeleteRecording: () -> Void
     let onToggleSynthesizedCover: () -> Void
+
+    private var isAnyPlaybackActive: Bool {
+        isFreestylePlayingAudio || isSynthesizedCoverPlaying
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -40,21 +45,27 @@ struct ControlsView: View {
                             Label(isFreestylePlayingAudio ? "Stop Source Audio" : sourceAudioTitle,
                                   systemImage: isFreestylePlayingAudio ? "stop.fill" : "speaker.wave.2.fill")
                         }
-                        Button(role: .destructive, action: onRemoveFreestyleAudio) {
-                            Label("Remove Stored Audio", systemImage: "speaker.slash.fill")
+                        if canPlaySynthesizedCover {
+                            Button(role: .destructive, action: onRemoveFreestyleAudio) {
+                                Label("Remove Stored Audio", systemImage: "speaker.slash.fill")
+                            }
+                        } else {
+                            Button(role: .destructive, action: onDeleteRecording) {
+                                Label("Delete Saved Song", systemImage: "trash.fill")
+                            }
                         }
                     } label: {
-                        Image(systemName: "waveform")
+                        Image(systemName: isAnyPlaybackActive ? "speaker.wave.2.fill" : "waveform")
                             .frame(width: 48, height: usesCompactLayout ? 44 : 48)
                     }
-                    .buttonStyle(StudioControlButtonStyle())
+                    .buttonStyle(StudioControlButtonStyle(isProminent: isAnyPlaybackActive, tint: AppGradients.primary))
                     .accessibilityLabel("Playback options")
                 } else if canPlaySynthesizedCover {
                     Button(action: onToggleSynthesizedCover) {
                         Image(systemName: isSynthesizedCoverPlaying ? "stop.fill" : "music.note.list")
                             .frame(width: 48, height: usesCompactLayout ? 44 : 48)
                     }
-                    .buttonStyle(StudioControlButtonStyle())
+                    .buttonStyle(StudioControlButtonStyle(isProminent: isSynthesizedCoverPlaying, tint: AppGradients.primary))
                     .accessibilityLabel(isSynthesizedCoverPlaying ? "Stop harmonica cover" : "Hear harmonica cover")
                 }
             }
@@ -105,7 +116,7 @@ struct StudioControlButtonStyle: ButtonStyle {
                      canPlayFreestyleAudio: false, isFreestylePlayingAudio: false, isFreestyleSong: false,
                      isImportedSong: false, canPlaySynthesizedCover: true, isSynthesizedCoverPlaying: false,
                      usesCompactLayout: false, onPrimaryAction: {}, onToggleFreestylePlayback: {},
-                     onRemoveFreestyleAudio: {}, onToggleSynthesizedCover: {})
+                     onRemoveFreestyleAudio: {}, onDeleteRecording: {}, onToggleSynthesizedCover: {})
             .padding()
     }
 }

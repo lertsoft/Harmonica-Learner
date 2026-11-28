@@ -18,7 +18,7 @@ nonisolated enum SongLinkProvider: String, Codable, Equatable {
     }
 }
 
-struct SongLinkDescriptor: Equatable {
+nonisolated struct SongLinkDescriptor: Equatable {
     let url: URL
     let provider: SongLinkProvider
 
@@ -26,8 +26,15 @@ struct SongLinkDescriptor: Equatable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              ["https", "http"].contains(scheme),
-              let host = url.host?.lowercased() else {
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            throw SongLinkImportError.invalidLink
+        }
+
+        guard scheme == "https" else {
+            if scheme == "http" {
+                throw SongLinkImportError.httpsRequired
+            }
             throw SongLinkImportError.invalidLink
         }
 
@@ -39,6 +46,9 @@ struct SongLinkDescriptor: Equatable {
         } else if host == "music.apple.com" || host.hasSuffix(".music.apple.com") {
             provider = .appleMusic
         } else if Self.audioExtensions.contains(url.pathExtension.lowercased()) {
+            guard !isPrivateOrLocalHost(host) else {
+                throw SongLinkImportError.invalidLink
+            }
             provider = .directAudio
         } else {
             provider = .web
@@ -50,9 +60,35 @@ struct SongLinkDescriptor: Equatable {
     private static let audioExtensions: Set<String> = [
         "aac", "aif", "aiff", "caf", "flac", "m4a", "mp3", "wav"
     ]
+
+    private static func isPrivateOrLocalHost(_ host: String) -> Bool {
+        let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if cleanHost == "localhost"
+            || cleanHost.hasSuffix(".local")
+            || cleanHost == "::1"
+            || cleanHost == "::" {
+            return true
+        }
+        let octets = cleanHost.split(separator: ".").compactMap { Int($0) }
+        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
+            return false
+        }
+        switch (octets[0], octets[1]) {
+        case (10, _), (127, _), (0, _):
+            return true
+        case (169, 254):
+            return true
+        case (172, 16...31):
+            return true
+        case (192, 168):
+            return true
+        default:
+            return false
+        }
+    }
 }
 
-struct LinkedSongTranscription {
+nonisolated struct LinkedSongTranscription {
     let title: String
     let bpm: Int
     let key: String
@@ -60,24 +96,29 @@ struct LinkedSongTranscription {
     let arrangement: HarmonicaArrangementSummary
 }
 
-enum SongLinkImportResult {
-    case downloadedAudio(URL)
+nonisolated enum SongLinkImportResult {
+    case downloadedAudio(URL, suggestedTitle: String?)
     case transcription(LinkedSongTranscription)
 }
 
-enum SongLinkImportError: LocalizedError, Equatable {
+nonisolated enum SongLinkImportError: LocalizedError, Equatable {
     case invalidLink
+    case httpsRequired
     case unsupportedWebLink
     case licensedServiceRequired(SongLinkProvider)
     case downloadFailed
     case fileTooLarge
+    case unsupportedContentType
+    case serviceError(String)
     case invalidServiceResponse
     case noPlayableNotes
 
     var errorDescription: String? {
         switch self {
         case .invalidLink:
-            return "Paste a complete http or https song link."
+            return "Paste a complete https song link."
+        case .httpsRequired:
+            return "Use an https link so the song download is encrypted."
         case .unsupportedWebLink:
             return "That page does not expose an audio file. Use a direct audio-file link or import the file from Files."
         case .licensedServiceRequired(let provider):
@@ -86,6 +127,10 @@ enum SongLinkImportError: LocalizedError, Equatable {
             return "The linked audio file could not be downloaded."
         case .fileTooLarge:
             return "The linked audio file is larger than the 200 MB import limit."
+        case .unsupportedContentType:
+            return "That link returned a web page instead of a direct audio file."
+        case .serviceError(let message):
+            return message
         case .invalidServiceResponse:
             return "The transcription service returned an invalid response."
         case .noPlayableNotes:
@@ -96,7 +141,9 @@ enum SongLinkImportError: LocalizedError, Equatable {
 
 /// Resolves direct audio links locally or delegates protected-service links to an optional,
 /// licensed backend that returns note events rather than copyrighted source audio.
-struct SongLinkImportService {
+nonisolated struct SongLinkImportService {
+    static let maxDownloadBytes: Int64 = 200 * 1_024 * 1_024
+
     private let session: URLSession
     private let transcriptionEndpoint: URL?
 
@@ -114,7 +161,8 @@ struct SongLinkImportService {
         key: String
     ) async throws -> SongLinkImportResult {
         if descriptor.provider == .directAudio {
-            return .downloadedAudio(try await downloadAudio(from: descriptor.url))
+            let downloaded = try await downloadAudio(from: descriptor.url)
+            return .downloadedAudio(downloaded.url, suggestedTitle: downloaded.suggestedTitle)
         }
 
         guard descriptor.provider != .web else {
@@ -126,6 +174,7 @@ struct SongLinkImportService {
 
         var request = URLRequest(url: transcriptionEndpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token = Self.configuredAPIToken {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -140,9 +189,17 @@ struct SongLinkImportService {
         )
 
         let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode),
-              let payload = try? JSONDecoder().decode(TranscriptionResponse.self, from: data) else {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw SongLinkImportError.invalidServiceResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            if let errorPayload = try? JSONDecoder().decode(TranscriptionErrorResponse.self, from: data),
+               !errorPayload.error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SongLinkImportError.serviceError(errorPayload.error)
+            }
+            throw SongLinkImportError.invalidServiceResponse
+        }
+        guard let payload = try? JSONDecoder().decode(TranscriptionResponse.self, from: data) else {
             throw SongLinkImportError.invalidServiceResponse
         }
 
@@ -177,6 +234,7 @@ struct SongLinkImportService {
             let end: Double
             let frequencies: [Double]
         }
+        let boundaryEpsilon = 1e-5
         var cursor = 0.0
         var timed: [TimedPitch] = []
         for event in events {
@@ -205,13 +263,14 @@ struct SongLinkImportService {
         var index = 0
         while index < boundaries.count {
             let nextTime = boundaries[index].time
-            if nextTime > time {
+            if nextTime - time > boundaryEpsilon {
                 observations.append(PitchObservation(
-                    frequencies: active.sorted().flatMap { timed[$0].frequencies }, duration: nextTime - time,
-                    startsNewNote: active.contains { abs(timed[$0].start - time) < 0.000001 }
+                    frequencies: active.sorted().flatMap { timed[$0].frequencies },
+                    duration: nextTime - time,
+                    startsNewNote: active.contains { abs(timed[$0].start - time) <= boundaryEpsilon }
                 ))
             }
-            while index < boundaries.count, boundaries[index].time == nextTime {
+            while index < boundaries.count, boundaries[index].time - nextTime <= boundaryEpsilon {
                 let boundary = boundaries[index]
                 if boundary.starts { active.insert(boundary.index) } else { active.remove(boundary.index) }
                 index += 1
@@ -221,30 +280,51 @@ struct SongLinkImportService {
         return HarmonicaArrangement.make(from: observations, layout: layout, minimumRunDuration: 0)
     }
 
-    private func downloadAudio(from url: URL) async throws -> URL {
-        let (temporaryURL, response) = try await session.download(from: url)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode) else {
-            try? FileManager.default.removeItem(at: temporaryURL)
+    @concurrent
+    private func downloadAudio(from url: URL) async throws -> (url: URL, suggestedTitle: String?) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        let limit = AudioDownloadLimit(maxBytes: Self.maxDownloadBytes)
+
+        let temporaryURL: URL
+        let response: URLResponse
+        do {
+            (temporaryURL, response) = try await session.download(for: request, delegate: limit)
+        } catch {
+            if limit.wasExceeded { throw SongLinkImportError.fileTooLarge }
+            try Task.checkCancellation()
+            if (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw SongLinkImportError.downloadFailed
         }
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        try Task.checkCancellation()
 
-        let size = (try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size <= 200 * 1_024 * 1_024 else {
-            try? FileManager.default.removeItem(at: temporaryURL)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200..<300).contains(httpResponse.statusCode) else {
+            throw SongLinkImportError.downloadFailed
+        }
+        if let mimeType = httpResponse.mimeType?.lowercased(),
+           mimeType == "text/html" || mimeType == "application/xhtml+xml" {
+            throw SongLinkImportError.unsupportedContentType
+        }
+        guard let fileSize = try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            throw SongLinkImportError.downloadFailed
+        }
+        guard !limit.wasExceeded, httpResponse.expectedContentLength <= Self.maxDownloadBytes,
+              Int64(fileSize) <= Self.maxDownloadBytes else {
             throw SongLinkImportError.fileTooLarge
         }
 
-        let fileExtension = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
         let namedURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("linked-song-\(UUID().uuidString).\(fileExtension)")
+            .appendingPathComponent("linked-song-\(UUID().uuidString).\(url.pathExtension.lowercased())")
         do {
             try FileManager.default.moveItem(at: temporaryURL, to: namedURL)
-            return namedURL
         } catch {
-            try? FileManager.default.removeItem(at: temporaryURL)
             throw SongLinkImportError.downloadFailed
         }
+        let rawName = url.deletingPathExtension().lastPathComponent
+        let title = (rawName.removingPercentEncoding ?? rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (namedURL, title.isEmpty || title == "/" ? nil : title)
     }
 
     private static var configuredEndpoint: URL? {
@@ -263,15 +343,48 @@ struct SongLinkImportService {
     }
 }
 
-private struct TranscriptionRequest: Encodable {
+// URLSession writes the response to disk and reports progress on its delegate queue.
+nonisolated private final class AudioDownloadLimit: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let maxBytes: Int64
+    private let lock = NSLock()
+    private var exceeded = false
+
+    init(maxBytes: Int64) {
+        self.maxBytes = maxBytes
+    }
+
+    var wasExceeded: Bool {
+        lock.withLock { exceeded }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesWritten > maxBytes || totalBytesExpectedToWrite > maxBytes else { return }
+        lock.withLock { exceeded = true }
+        downloadTask.cancel()
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+}
+
+nonisolated private struct TranscriptionRequest: Encodable {
     let sourceURL: URL
     let provider: SongLinkProvider
     let harmonicaKey: String
     let layout: String
 }
 
-private struct TranscriptionResponse: Decodable {
+nonisolated private struct TranscriptionResponse: Decodable {
     let title: String
     let bpm: Int?
     let notes: [HarmonicaNoteEvent]
+}
+
+nonisolated private struct TranscriptionErrorResponse: Decodable {
+    let error: String
 }

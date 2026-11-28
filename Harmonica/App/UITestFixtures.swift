@@ -3,16 +3,15 @@ import Foundation
 import AVFoundation
 
 enum UITestFixtures {
+    static var observesReviewRequests: Bool {
+        ProcessInfo.processInfo.arguments.contains("-ui-test-observe-review-requests")
+    }
+
     static func seedIfRequested() {
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("-ui-test-reset-review-prompts") {
             let defaults = UserDefaults.standard
-            [
-                "practice.reviewPromptedVersion",
-                "practice.reviewFreestyleOfferedVersion",
-                "practice.reviewImportOfferedVersion",
-                "practice.reviewGuidedOfferedVersion"
-            ].forEach(defaults.removeObject(forKey:))
+            defaults.removeObject(forKey: AppStorageKeys.reviewPromptedVersion)
         }
 
         if arguments.contains("-ui-test-seed-screen-fit-song") {
@@ -21,7 +20,7 @@ enum UITestFixtures {
 
         guard arguments.contains("-ui-test-seed-recording") else { return }
         let id = UUID(uuidString: "84781077-38A0-43E9-B6FA-388D1648D277")!
-        let store = FreestyleRecordingStore()
+        let store = FreestyleRecordingStore.shared
         guard !store.loadAll().contains(where: { $0.id == id }) else { return }
         let recording = FreestyleRecording(
             id: id,
@@ -63,8 +62,8 @@ enum UITestFixtures {
                 transpositionSemitones: -5, detectedChordCount: 412, octaveShift: 2
             )
         )
-        try? FreestyleRecordingStore().save(recording)
-        UserDefaults.standard.set(recording.asSong.id, forKey: "practice.selectedSongID")
+        try? FreestyleRecordingStore.shared.save(recording)
+        UserDefaults.standard.set(recording.asSong.id, forKey: AppStorageKeys.selectedSongID)
     }
 
     /// Exercises the real local audio import path, not preconstructed tablature.
@@ -72,9 +71,9 @@ enum UITestFixtures {
         guard ProcessInfo.processInfo.arguments.contains("-ui-test-import-chord") else { return }
         let title = "UI Chord Arrangement"
         // A rerun imports afresh so changes to the analyzer are exercised.
-        let store = FreestyleRecordingStore()
+        let store = FreestyleRecordingStore.shared
         for existing in store.loadAll() where existing.title == title { try? store.delete(id: existing.id) }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("chord-journey.caf")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("chord-journey-\(UUID()).caf")
         do {
             let rate = 44_100.0
             let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
@@ -90,9 +89,11 @@ enum UITestFixtures {
             }
             let file = try AVAudioFile(forWriting: url, settings: format.settings)
             try file.write(from: buffer)
-        } catch { return }
-        model.importSong(from: url, titleOverride: title)
-        try? FileManager.default.removeItem(at: url)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        model.importSong(from: url, titleOverride: title, deleteSourceOnCompletion: true)
     }
 
 }

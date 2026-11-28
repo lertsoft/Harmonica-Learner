@@ -4,48 +4,73 @@ import StoreKit
 import UniformTypeIdentifiers
 
 struct PracticeView: View {
+    private enum ActiveSheet: Identifiable, Equatable {
+        case purchaseUnlock
+        case setup
+        case musicLibraryPicker
+        case addSongOptions
+        case songRecorder
+
+        var id: String {
+            switch self {
+            case .purchaseUnlock: return "purchaseUnlock"
+            case .setup: return "setup"
+            case .musicLibraryPicker: return "musicLibraryPicker"
+            case .addSongOptions: return "addSongOptions"
+            case .songRecorder: return "songRecorder"
+            }
+        }
+    }
+
+    private enum PendingPostDismissAction {
+        case showSheet(ActiveSheet)
+        case showOnboarding
+        case showFileImporter
+        case requestMusicLibrary
+        case showSongLinkPrompt
+        case showRenamePrompt
+        case showDeleteConfirm
+    }
+
     @StateObject private var viewModel = PracticeViewModel()
     @StateObject private var fullAccessStore = FullAccessStore()
-    @AppStorage("hasSeenPracticeOnboarding") private var hasSeenOnboarding = false
-    @AppStorage("callAndResponseEnabled") private var callAndResponseEnabled = false
-    @AppStorage("practice.sensitivity") private var storedSensitivity = 0.035
-    @AppStorage("practice.layout") private var storedLayout = HarmonicaLayout.diatonicC.rawValue
-    @AppStorage("practice.selectedSongID") private var storedSelectedSongID = ""
+    @AppStorage(AppStorageKeys.hasSeenOnboarding) private var hasSeenOnboarding = false
+    @AppStorage(AppStorageKeys.callAndResponseEnabled) private var callAndResponseEnabled = false
+    @AppStorage(AppStorageKeys.sensitivity) private var storedSensitivity = 0.035
+    @AppStorage(AppStorageKeys.layout) private var storedLayout = HarmonicaLayout.diatonicC.rawValue
+    @AppStorage(AppStorageKeys.selectedSongID) private var storedSelectedSongID = ""
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.requestReview) private var requestReview
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("practice.reviewPromptedVersion") private var reviewPromptedVersion = ""
-    @AppStorage("practice.reviewFreestyleOfferedVersion") private var reviewFreestyleOfferedVersion = ""
-    @AppStorage("practice.reviewImportOfferedVersion") private var reviewImportOfferedVersion = ""
-    @AppStorage("practice.reviewGuidedOfferedVersion") private var reviewGuidedOfferedVersion = ""
+    @AppStorage(AppStorageKeys.reviewPromptedVersion) private var reviewPromptedVersion = ""
 
+    @State private var activeSheet: ActiveSheet?
+    @State private var pendingPostDismissAction: PendingPostDismissAction?
+    @State private var pendingUnlockedImportAction: PendingPostDismissAction?
     @State private var showOnboarding = false
     @State private var onboardingStep = 0
-    @State private var showMicAlert = false
-    @State private var micAlertMessage = ""
+    @State private var permissionAlertMessage: String?
+    @State private var errorAlertMessage: String?
     @State private var showRemoveAudioConfirm = false
     @State private var showDeleteRecordingConfirm = false
+    @State private var pendingDeleteRecordingID: UUID?
     @State private var showRenamePrompt = false
+    @State private var pendingRenameRecordingID: UUID?
     @State private var isSongImporterPresented = false
-    @State private var isMusicLibraryPickerPresented = false
-    @State private var isSongRecorderPresented = false
-    @State private var showAddSongOptions = false
     @State private var showSongLinkPrompt = false
     @State private var songLinkText = ""
     @State private var renameText = ""
     @State private var recordedSongTitle = ""
     @State private var isStartingSongRecording = false
     @State private var songRecordingStartTask: Task<Void, Never>?
-    @State private var showSetupSheet = false
     @State private var lastMissHapticDate = Date.distantPast
     @State private var hasRestoredPreferences = false
-    @State private var reviewPromptMoment: ReviewPromptMoment?
+    @State private var showRecoveryAlert = false
     @State private var pendingReviewPromptTask: Task<Void, Never>?
-
-    private var isPurchaseRequired: Bool {
-        viewModel.successfulMusicLibraryImports >= LibraryImportAllowance.freeSongCount
-            && !fullAccessStore.hasFullAccess
-    }
+    @State private var callAndResponseTask: Task<Void, Never>?
+    #if DEBUG
+    @State private var interceptedReviewRequestCount = 0
+    #endif
 
     var body: some View {
         practiceScreen
@@ -59,14 +84,24 @@ struct PracticeView: View {
             }
             .onChange(of: fullAccessStore.hasFullAccess) { _, unlocked in
                 viewModel.hasFullAccess = unlocked
-            }
-            .onChange(of: viewModel.successfulMusicLibraryImports) { _, count in
-                if count >= LibraryImportAllowance.freeSongCount && !fullAccessStore.hasFullAccess {
-                    if viewModel.isFreestyleRecording {
-                        _ = try? viewModel.stopFreestyleRecordingAndSave(selectSavedSong: false)
+                if unlocked {
+                    viewModel.requiresImportUnlock = false
+                    if activeSheet == .purchaseUnlock {
+                        if let resumeAction = pendingUnlockedImportAction {
+                            pendingUnlockedImportAction = nil
+                            pendingPostDismissAction = resumeAction
+                        }
+                        activeSheet = nil
+                    } else {
+                        pendingUnlockedImportAction = nil
                     }
-                    viewModel.audioService.stop()
-                    viewModel.notePlaybackService.stop()
+                }
+            }
+            .onChange(of: viewModel.requiresImportUnlock) { _, required in
+                if required {
+                    presentSheet(.purchaseUnlock)
+                } else if activeSheet == .purchaseUnlock {
+                    activeSheet = nil
                 }
             }
             .onChange(of: viewModel.isPracticeComplete) { _, completed in
@@ -74,11 +109,11 @@ struct PracticeView: View {
             }
             .onChange(of: viewModel.lastSuccessfulSongImportID) { _, importID in
                 guard importID != nil else { return }
-                queueReviewPrompt(for: .songImport)
+                queueReviewRequest()
             }
             .onChange(of: viewModel.lastSuccessfulFreestyleRecordingID) { _, recordingID in
                 guard recordingID != nil else { return }
-                queueReviewPrompt(for: .freestyle)
+                queueReviewRequest()
             }
             .onChange(of: showOnboarding) { _, presented in
                 if presented {
@@ -86,9 +121,27 @@ struct PracticeView: View {
                     pendingReviewPromptTask = nil
                 }
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    pendingReviewPromptTask?.cancel()
+                    callAndResponseTask?.cancel()
+                    cancelPendingSongRecordingStart()
+                    viewModel.handleAppDidEnterBackground()
+                }
+            }
+            .onChange(of: viewModel.isRecordingSong) { _, recording in
+                if !recording, activeSheet == .songRecorder, viewModel.recoverableSongTake != nil {
+                    activeSheet = nil
+                }
+            }
+            .onChange(of: availableRecoveryID, initial: true) { _, id in
+                if id != nil { showRecoveryAlert = true }
+            }
             .onDisappear {
                 pendingReviewPromptTask?.cancel()
                 pendingReviewPromptTask = nil
+                callAndResponseTask?.cancel()
+                callAndResponseTask = nil
             }
     }
 
@@ -112,33 +165,29 @@ struct PracticeView: View {
                                 .padding(.horizontal, layout.horizontalPadding)
                         }
                         .accessibilityIdentifier("accessible-practice-content")
-                        .allowsHitTesting(!showOnboarding && !viewModel.isImportingSong && !isPurchaseRequired)
+                        .allowsHitTesting(!showOnboarding && !viewModel.isImportingSong)
                     } else {
                         practiceContent(layout: layout)
                             .frame(maxWidth: layout.contentMaxWidth)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .padding(.horizontal, layout.horizontalPadding)
-                            .allowsHitTesting(!showOnboarding && !viewModel.isImportingSong && !isPurchaseRequired)
+                            .allowsHitTesting(!showOnboarding && !viewModel.isImportingSong)
                     }
 
-                    controlsPanel(safeAreaBottom: 0, usesCompactLayout: layout.isCompactHeight)
-                        .disabled(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
+                    controlsPanel(usesCompactLayout: layout.isCompactHeight)
+                        .disabled(showOnboarding || viewModel.isImportingSong)
                 }
                 .padding(.vertical, 8)
                 .accessibilityElement(children: .contain)
-                .accessibilityHidden(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
+                .accessibilityHidden(showOnboarding || viewModel.isImportingSong)
 
-                if viewModel.isImportingSong && !isPurchaseRequired {
+                if viewModel.isImportingSong {
                     importingOverlay
-                }
-
-                if isPurchaseRequired {
-                    purchaseOverlay
                 }
             }
             .overlayPreferenceValue(OnboardingCoachTargetKey.self) { targets in
                 GeometryReader { overlayProxy in
-                    if showOnboarding && !isPurchaseRequired {
+                    if showOnboarding {
                         onboardingOverlay(
                             targetFrame: targets[currentOnboardingTarget].map { overlayProxy[$0] }
                         )
@@ -148,16 +197,34 @@ struct PracticeView: View {
             }
             .animation(.easeInOut(duration: 0.2), value: onboardingStep)
         }
+        .overlay(alignment: .topLeading) {
+            #if DEBUG
+            if UITestFixtures.observesReviewRequests {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("review-request-status")
+                    .accessibilityLabel("Review request status")
+                    .accessibilityValue("\(reviewPromptedVersion.isEmpty ? "unrequested" : "requested"):\(interceptedReviewRequestCount)")
+                    .allowsHitTesting(false)
+            }
+            #endif
+        }
+        .onChange(of: viewModel.acceptedNoteCount) { oldCount, newCount in
+            guard newCount > oldCount else { return }
+            triggerHapticFeedback(for: .hit)
+        }
         .onChange(of: viewModel.matchState) { oldValue, newValue in
-            if newValue == .hit && oldValue != .hit {
-                triggerHapticFeedback(for: .hit)
-            } else if newValue == .miss && oldValue != .miss {
+            if newValue == .miss && oldValue != .miss {
                 triggerHapticFeedback(for: .miss)
             }
         }
         .onChange(of: viewModel.selectedSong) { oldValue, newValue in
             viewModel.handleSelectedSongChange(from: oldValue, to: newValue)
             storedSelectedSongID = newValue?.id ?? ""
+            if oldValue?.id != newValue?.id {
+                playCallAndResponseReferenceIfNeeded()
+            }
         }
         .onChange(of: viewModel.sensitivity) { _, newValue in
             storedSensitivity = newValue
@@ -168,82 +235,33 @@ struct PracticeView: View {
         .onChange(of: viewModel.currentNoteIndex) { _, _ in
             playCallAndResponseReferenceIfNeeded()
         }
-        .sheet(isPresented: $showSetupSheet) {
-            PracticeSetupSheet(
-                selectedLayout: $viewModel.selectedLayout,
-                sensitivity: $viewModel.sensitivity,
-                callAndResponseEnabled: $callAndResponseEnabled,
-                audioService: viewModel.audioService,
-                isCalibrating: viewModel.isCalibratingSensitivity,
-                onAutoCalibrate: autoCalibrateSensitivity,
-                onShowQuickStart: {
-                    showSetupSheet = false
-                    DispatchQueue.main.async {
-                        onboardingStep = 0
-                        showOnboarding = true
-                    }
-                }
+        .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismiss) { sheet in
+            sheetContent(for: sheet)
+        }
+        .alert(
+            "Permission Needed",
+            isPresented: Binding(
+                get: { permissionAlertMessage != nil },
+                set: { if !$0 { permissionAlertMessage = nil } }
             )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(.ultraThinMaterial)
-        }
-        .sheet(isPresented: $isMusicLibraryPickerPresented) {
-            MusicLibraryPicker { assetURL, title in
-                isMusicLibraryPickerPresented = false
-                viewModel.importSongFromMusicLibrary(assetURL: assetURL, title: title)
-            } onFailure: { message in
-                isMusicLibraryPickerPresented = false
-                micAlertMessage = message
-                showMicAlert = true
-            } onCancel: {
-                isMusicLibraryPickerPresented = false
-            }
-        }
-        .sheet(isPresented: $showAddSongOptions) {
-            AddPracticeSongSheet(
-                libraryImportCount: viewModel.successfulMusicLibraryImports,
-                onChooseFile: { presentAfterAddSheet { isSongImporterPresented = true } },
-                onChooseMusic: { presentAfterAddSheet { requestMusicLibraryAccess() } },
-                onRecordSong: {
-                    recordedSongTitle = ""
-                    presentAfterAddSheet { isSongRecorderPresented = true }
-                },
-                onPasteLink: { presentAfterAddSheet { showSongLinkPrompt = true } }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $isSongRecorderPresented, onDismiss: {
-            cancelPendingSongRecordingStart()
-            if viewModel.isRecordingSong {
-                viewModel.cancelSongRecording()
-            }
-        }) {
-            songRecorderSheet
-                .interactiveDismissDisabled(viewModel.isRecordingSong || isStartingSongRecording)
-                .presentationDetents([.medium])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(.ultraThinMaterial)
-        }
-        .sheet(item: $reviewPromptMoment) { moment in
-            ReviewCallToActionSheet(
-                moment: moment,
-                onReview: { requestAppStoreReview(from: moment) },
-                onNotNow: { reviewPromptMoment = nil }
-            )
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(.ultraThinMaterial)
-            .interactiveDismissDisabled()
-        }
-        .alert("Harmonica Learner", isPresented: $showMicAlert) {
+        ) {
             Button("Open Settings") {
                 openAppSettings()
             }
-            Button("OK", role: .cancel) {}
+            Button("OK", role: .cancel) { permissionAlertMessage = nil }
         } message: {
-            Text(micAlertMessage)
+            Text(permissionAlertMessage ?? "")
+        }
+        .alert(
+            "Harmonica Learner",
+            isPresented: Binding(
+                get: { errorAlertMessage != nil },
+                set: { if !$0 { errorAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { errorAlertMessage = nil }
+        } message: {
+            Text(errorAlertMessage ?? "")
         }
         .alert("Paste Song Link", isPresented: $showSongLinkPrompt) {
             TextField("Spotify, YouTube, Apple Music, or audio URL", text: $songLinkText)
@@ -271,16 +289,35 @@ struct PracticeView: View {
         .alert("Rename Saved Song", isPresented: $showRenamePrompt) {
             TextField("Song name", text: $renameText)
             Button("Save") {
+                defer { pendingRenameRecordingID = nil }
+                guard let id = pendingRenameRecordingID else { return }
                 do {
-                    try viewModel.renameSelectedRecording(to: renameText)
+                    try viewModel.renameRecording(id: id, to: renameText)
                 } catch {
-                    micAlertMessage = "Could not rename this song: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not rename this song: \(error.localizedDescription)"
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingRenameRecordingID = nil
+            }
         } message: {
             Text("This changes the name in your saved practice library.")
+        }
+        .alert("Keep Recorded Take?", isPresented: $showRecoveryAlert, presenting: viewModel.recoverableSongTake) { take in
+            if !take.isFreestyle && take.capturedNotes.isEmpty {
+                Button("Retry Analysis") {
+                    viewModel.retryRecoverableSongTake(id: take.id)
+                }
+            }
+            Button(take.capturedNotes.isEmpty ? "Save Audio Only" : "Save Recording") {
+                viewModel.saveRecoverableSongTake(id: take.id)
+            }
+            Button("Discard Recording", role: .destructive) {
+                viewModel.discardRecoverableSongTake(id: take.id)
+            }
+            Button("Later", role: .cancel) {}
+        } message: { take in
+            Text("\(take.title)\n\(take.failureMessage)")
         }
         .fileImporter(
             isPresented: $isSongImporterPresented,
@@ -293,8 +330,7 @@ struct PracticeView: View {
                     viewModel.importSong(from: url)
                 }
             case .failure(let error):
-                micAlertMessage = "Could not open that song: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not open that song: \(error.localizedDescription)"
             }
         }
         .confirmationDialog(
@@ -306,8 +342,7 @@ struct PracticeView: View {
                 do {
                     try viewModel.removeSelectedFreestyleAudio()
                 } catch {
-                    micAlertMessage = "Could not remove background audio: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not remove background audio: \(error.localizedDescription)"
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -320,16 +355,140 @@ struct PracticeView: View {
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive) {
+                defer { pendingDeleteRecordingID = nil }
+                guard let id = pendingDeleteRecordingID else { return }
                 do {
-                    try viewModel.deleteSelectedRecording()
+                    try viewModel.deleteRecording(id: id)
                 } catch {
-                    micAlertMessage = "Could not delete this song: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not delete this song: \(error.localizedDescription)"
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingDeleteRecordingID = nil
+            }
         } message: {
             Text("This permanently deletes the saved notes and audio from this device.")
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .purchaseUnlock:
+            purchaseOverlay
+        case .setup:
+            PracticeSetupSheet(
+                selectedLayout: $viewModel.selectedLayout,
+                sensitivity: $viewModel.sensitivity,
+                callAndResponseEnabled: $callAndResponseEnabled,
+                audioService: viewModel.audioService,
+                fullAccessStore: fullAccessStore,
+                isCalibrating: viewModel.isCalibratingSensitivity,
+                onAutoCalibrate: autoCalibrateSensitivity,
+                onShowQuickStart: {
+                    if viewModel.isFreestyleRecording {
+                        do {
+                            try viewModel.stopFreestyleRecordingAndSave(selectSavedSong: false)
+                        } catch {
+                            activeSheet = nil
+                            return
+                        }
+                    }
+                    viewModel.exitFreestyleMode()
+                    pendingPostDismissAction = .showOnboarding
+                    activeSheet = nil
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(.ultraThinMaterial)
+        case .musicLibraryPicker:
+            MusicLibraryPicker { assetURL, title in
+                activeSheet = nil
+                viewModel.importSongFromMusicLibrary(assetURL: assetURL, title: title)
+            } onFailure: { message in
+                activeSheet = nil
+                errorAlertMessage = message
+            } onCancel: {
+                activeSheet = nil
+            }
+        case .addSongOptions:
+            AddPracticeSongSheet(
+                libraryImportCount: viewModel.successfulSongImports,
+                hasFullAccess: fullAccessStore.hasFullAccess,
+                onChooseFile: { queueAfterAddSheet(.showFileImporter) },
+                onChooseMusic: { queueAfterAddSheet(.requestMusicLibrary) },
+                onRecordSong: {
+                    recordedSongTitle = ""
+                    queueAfterAddSheet(.showSheet(.songRecorder))
+                },
+                onPasteLink: { queueAfterAddSheet(.showSongLinkPrompt) }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        case .songRecorder:
+            songRecorderSheet
+                .interactiveDismissDisabled(viewModel.isRecordingSong || isStartingSongRecording)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(.ultraThinMaterial)
+                .onDisappear {
+                    cancelPendingSongRecordingStart()
+                    if viewModel.isRecordingSong {
+                        viewModel.cancelSongRecording()
+                    }
+                }
+        }
+    }
+
+    private func presentSheet(_ sheet: ActiveSheet) {
+        if activeSheet == nil {
+            activeSheet = sheet
+        } else if activeSheet != sheet {
+            pendingPostDismissAction = .showSheet(sheet)
+            activeSheet = nil
+        }
+    }
+
+    private func handleActiveSheetDismiss() {
+        if viewModel.requiresImportUnlock && !fullAccessStore.hasFullAccess && pendingPostDismissAction == nil {
+            viewModel.requiresImportUnlock = false
+            pendingUnlockedImportAction = nil
+        }
+
+        guard let action = pendingPostDismissAction else { return }
+        pendingPostDismissAction = nil
+        runPostDismissAction(action)
+    }
+
+    private func runPostDismissAction(_ action: PendingPostDismissAction) {
+        switch action {
+        case .showSheet(let sheet):
+            activeSheet = sheet
+        case .showOnboarding:
+            onboardingStep = 0
+            showOnboarding = true
+        case .showFileImporter:
+            isSongImporterPresented = true
+        case .requestMusicLibrary:
+            requestMusicLibraryAccess()
+        case .showSongLinkPrompt:
+            showSongLinkPrompt = true
+        case .showRenamePrompt:
+            showRenamePrompt = true
+        case .showDeleteConfirm:
+            showDeleteRecordingConfirm = true
+        }
+    }
+
+    private func queueAfterAddSheet(_ action: PendingPostDismissAction) {
+        if viewModel.authorizeSongImport() {
+            pendingPostDismissAction = action
+            activeSheet = nil
+        } else {
+            pendingUnlockedImportAction = action
+            pendingPostDismissAction = .showSheet(.purchaseUnlock)
+            activeSheet = nil
         }
     }
 
@@ -345,15 +504,20 @@ struct PracticeView: View {
                 preferredTextSize: dynamicTypeSize,
                 onToggleFreestyleMode: handleFreestyleModeToggle,
                 onSelectSong: { _ = selectSongForPractice($0) },
-                onShowSetup: { showSetupSheet = true },
-                onAddSong: { showAddSongOptions = true },
+                onShowSetup: { presentSheet(.setup) },
+                onAddSong: { presentSheet(.addSongOptions) },
                 onRenameSong: prepareRename,
                 onDeleteSong: prepareDelete
             )
-            .accessibilityHidden(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
+            .accessibilityHidden(showOnboarding || viewModel.isImportingSong)
 
             if let notice = viewModel.noticeMessage {
                 noticeBanner(notice)
+            }
+
+            if viewModel.recoverableSongTake != nil {
+                Button("Recover Recording") { showRecoveryAlert = true }
+                    .buttonStyle(.bordered)
             }
 
             if viewModel.isFreestyleMode {
@@ -399,6 +563,7 @@ struct PracticeView: View {
             hasUnrecoveredAudio: viewModel.selectedRecording?.notes.isEmpty == true,
             detectedPitch: viewModel.detectedPitch,
             matchState: viewModel.matchState,
+            acceptedNoteCount: viewModel.acceptedNoteCount,
             isAudioRunning: viewModel.isAudioRunning,
             isReferenceNotePlaying: viewModel.isReferenceNotePlaying,
             canProgress: viewModel.selectedFreestyleHasPlayableNotes,
@@ -409,7 +574,7 @@ struct PracticeView: View {
             onSkip: viewModel.advanceNote,
             onToggleReferenceNote: handleReferenceNoteToggle
         )
-        .accessibilityHidden(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
+        .accessibilityHidden(showOnboarding || viewModel.isImportingSong)
     }
 
     private var pitchAndProgressContent: some View {
@@ -418,9 +583,10 @@ struct PracticeView: View {
             currentNoteIndex: viewModel.currentNoteIndex,
             matchState: viewModel.matchState,
             layout: viewModel.selectedLayout,
+            isComplete: viewModel.isPracticeComplete,
             arrangementExplanation: viewModel.selectedRecording?.arrangement?.explanation
         )
-        .accessibilityHidden(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
+        .accessibilityHidden(showOnboarding || viewModel.isImportingSong)
     }
 
     private var freestyleLiveCard: some View {
@@ -505,63 +671,63 @@ struct PracticeView: View {
 
     private var songRecorderSheet: some View {
         ScrollView {
-        VStack(spacing: 18) {
-            VStack(spacing: 6) {
-                if isStartingSongRecording {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(AppColors.primaryGradientStart)
-                        .frame(width: 48, height: 48)
-                } else {
-                    Image(systemName: viewModel.isRecordingSong ? "waveform.circle.fill" : "mic.circle.fill")
-                        .font(.system(size: 48))
-                        .foregroundStyle(viewModel.isRecordingSong ? AppColors.missGradientStart : AppColors.primaryGradientStart)
+            VStack(spacing: 18) {
+                VStack(spacing: 6) {
+                    if isStartingSongRecording {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(AppColors.primaryGradientStart)
+                            .frame(width: 48, height: 48)
+                    } else {
+                        Image(systemName: viewModel.isRecordingSong ? "waveform.circle.fill" : "mic.circle.fill")
+                            .font(.system(size: 48))
+                            .foregroundStyle(viewModel.isRecordingSong ? AppColors.missGradientStart : AppColors.primaryGradientStart)
+                    }
+                    Text(isStartingSongRecording ? "Preparing the recorder…" : (viewModel.isRecordingSong ? "Recording the song…" : "Record a Playing Song"))
+                        .font(AppTypography.title)
+                        .foregroundStyle(AppColors.textPrimary)
+                    Text(viewModel.isRecordingSong
+                         ? "Play the song near this device. The full recording is analyzed; clearer audio gives better note and chord estimates."
+                         : "Play a song on another device or perform nearby. Audio stays on this device and becomes an approximate harmonica arrangement with chord tones played in sequence. Other apps’ internal audio is not captured.")
+                        .font(AppTypography.caption)
+                        .foregroundStyle(AppColors.textSecondary)
+                        .multilineTextAlignment(.center)
                 }
-                Text(isStartingSongRecording ? "Preparing the recorder…" : (viewModel.isRecordingSong ? "Recording the song…" : "Record a Playing Song"))
-                    .font(AppTypography.title)
+
+                TextField("Song name (optional)", text: $recordedSongTitle)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(viewModel.isRecordingSong || isStartingSongRecording)
+
+                Text(formattedElapsed(viewModel.songRecordingElapsed))
+                    .font(AppTypography.mono.monospacedDigit())
                     .foregroundStyle(AppColors.textPrimary)
-                Text(viewModel.isRecordingSong
-                     ? "Play the song near this device. The full recording is analyzed; clearer audio gives better note and chord estimates."
-                     : "Play a song on another device or perform nearby. Audio stays on this device and becomes an approximate harmonica arrangement with chord tones played in sequence. Other apps’ internal audio is not captured.")
-                    .font(AppTypography.caption)
-                    .foregroundStyle(AppColors.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
 
-            TextField("Song name (optional)", text: $recordedSongTitle)
-                .textFieldStyle(.roundedBorder)
-                .disabled(viewModel.isRecordingSong || isStartingSongRecording)
-
-            Text(formattedElapsed(viewModel.songRecordingElapsed))
-                .font(AppTypography.mono.monospacedDigit())
-                .foregroundStyle(AppColors.textPrimary)
-
-            Button {
-                handleSongRecordingToggle()
-            } label: {
-                Label(viewModel.isRecordingSong ? "Stop and Analyze" : "Start Recording",
-                      systemImage: viewModel.isRecordingSong ? "stop.fill" : "record.circle")
-                    .frame(maxWidth: .infinity, minHeight: 46)
-            }
-            .buttonStyle(StudioControlButtonStyle(isProminent: true, tint: viewModel.isRecordingSong ? AppGradients.miss : AppGradients.primary))
-            .disabled(isStartingSongRecording)
-
-            if viewModel.isRecordingSong {
-                Button("Discard Recording", role: .destructive) {
-                    viewModel.cancelSongRecording()
-                    isSongRecorderPresented = false
+                Button {
+                    handleSongRecordingToggle()
+                } label: {
+                    Label(viewModel.isRecordingSong ? "Stop and Analyze" : "Start Recording",
+                          systemImage: viewModel.isRecordingSong ? "stop.fill" : "record.circle")
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 }
-            } else {
-                Button("Cancel", role: .cancel) {
-                    cancelPendingSongRecordingStart()
-                    isSongRecorderPresented = false
-                }
+                .buttonStyle(StudioControlButtonStyle(isProminent: true, tint: viewModel.isRecordingSong ? AppGradients.miss : AppGradients.primary))
+                .disabled(isStartingSongRecording)
+
+                if viewModel.isRecordingSong {
+                    Button("Discard Recording", role: .destructive) {
+                        viewModel.cancelSongRecording()
+                        activeSheet = nil
+                    }
+                } else {
+                    Button("Cancel", role: .cancel) {
+                        cancelPendingSongRecordingStart()
+                        activeSheet = nil
+                    }
                     .foregroundStyle(AppColors.textSecondary)
+                }
             }
-        }
-        .padding(22)
-        .frame(maxWidth: 560)
-        .frame(maxWidth: .infinity)
+            .padding(22)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -617,83 +783,89 @@ struct PracticeView: View {
                     .foregroundStyle(AppColors.textPrimary)
             } else {
                 ScrollView {
-                VStack(spacing: 20) {
-                    Image(systemName: "music.note.house.fill")
-                        .font(.system(size: 54, weight: .light))
-                        .foregroundStyle(AppColors.cyanAccent)
-                        .padding(.top, 12)
+                    VStack(spacing: 20) {
+                        Image(systemName: "music.note.house.fill")
+                            .font(.system(size: 54, weight: .light))
+                            .foregroundStyle(AppColors.cyanAccent)
+                            .padding(.top, 12)
 
-                    Text("Keep the music going")
-                        .font(AppTypography.hero)
-                        .foregroundStyle(AppColors.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .minimumScaleFactor(0.7)
+                        Text("Keep the music going")
+                            .font(AppTypography.hero)
+                            .foregroundStyle(AppColors.textPrimary)
+                            .multilineTextAlignment(.center)
+                            .minimumScaleFactor(0.7)
 
-                    Text("You've added five songs from your Music Library. Unlock Harmonica Learner to keep practicing and add more songs.")
-                        .font(AppTypography.body)
-                        .foregroundStyle(AppColors.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
+                        Text("Your first five song imports are free. Unlock unlimited imports with a one-time purchase. You can keep practicing all your saved songs for free.")
+                            .font(AppTypography.body)
+                            .foregroundStyle(AppColors.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(alignment: .leading, spacing: 12) {
-                        onboardingRow(icon: "checkmark.circle.fill", text: "Keep your saved songs and recordings")
-                        onboardingRow(icon: "checkmark.circle.fill", text: "Continue importing local Music Library tracks")
-                        onboardingRow(icon: "checkmark.circle.fill", text: "One-time purchase, no subscription")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(18)
-                    .liquidGlass(cornerRadius: 20, intensity: 0.04)
+                        VStack(alignment: .leading, spacing: 12) {
+                            onboardingRow(icon: "checkmark.circle.fill", text: "Practice all your saved songs")
+                            onboardingRow(icon: "checkmark.circle.fill", text: "Unlimited imports from Files, Music Library, recordings, and supported links")
+                            onboardingRow(icon: "checkmark.circle.fill", text: "One-time purchase, no subscription")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                        .liquidGlass(cornerRadius: 20, intensity: 0.04)
 
-                    Button {
-                        Task { await fullAccessStore.purchase() }
-                    } label: {
-                        Text(fullAccessStore.product.map { "Unlock for \($0.displayPrice)" } ?? "Purchase unavailable")
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                    }
-                    .buttonStyle(StudioControlButtonStyle(isProminent: true, tint: AppGradients.primary))
-                    .disabled(fullAccessStore.product == nil || fullAccessStore.isBusy)
+                        Button {
+                            Task { await fullAccessStore.purchase() }
+                        } label: {
+                            Text(fullAccessStore.product.map { "Unlock for \($0.displayPrice)" } ?? "Purchase unavailable")
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                        .buttonStyle(StudioControlButtonStyle(isProminent: true, tint: AppGradients.primary))
+                        .disabled(fullAccessStore.product == nil || fullAccessStore.isBusy)
 
-                    Button("Restore Purchase") {
-                        Task { await fullAccessStore.restore() }
-                    }
-                    .frame(minHeight: 44)
-                    .disabled(fullAccessStore.isBusy)
+                        Button("Continue Practicing") {
+                            pendingUnlockedImportAction = nil
+                            viewModel.requiresImportUnlock = false
+                            activeSheet = nil
+                        }
+                        .frame(minHeight: 44)
 
-                    if fullAccessStore.product == nil {
-                        Button("Retry Purchase Loading") {
-                            Task { await fullAccessStore.loadProduct() }
+                        Button("Restore Purchase") {
+                            Task { await fullAccessStore.restore() }
                         }
                         .frame(minHeight: 44)
                         .disabled(fullAccessStore.isBusy)
-                    }
 
-                    if fullAccessStore.isBusy {
-                        ProgressView().tint(AppColors.cyanAccent)
+                        if fullAccessStore.product == nil {
+                            Button(fullAccessStore.isLoadingProduct ? "Loading Purchase…" : "Retry Purchase Loading") {
+                                Task { await fullAccessStore.loadProduct() }
+                            }
+                            .frame(minHeight: 44)
+                            .disabled(fullAccessStore.isBusy || fullAccessStore.isLoadingProduct)
+                        }
+
+                        if fullAccessStore.isBusy || fullAccessStore.isLoadingProduct {
+                            ProgressView().tint(AppColors.cyanAccent)
+                        }
+                        if let error = fullAccessStore.errorMessage {
+                            Text(error)
+                                .font(AppTypography.caption)
+                                .foregroundStyle(AppColors.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
                     }
-                    if let error = fullAccessStore.errorMessage {
-                        Text(error)
-                            .font(AppTypography.caption)
-                            .foregroundStyle(AppColors.textSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .frame(maxWidth: 520)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 24)
+                    .frame(maxWidth: 520)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 24)
                 }
             }
         }
         .accessibilityAddTraits(.isModal)
     }
 
-    private func controlsPanel(safeAreaBottom: CGFloat, usesCompactLayout: Bool) -> some View {
+    private func controlsPanel(usesCompactLayout: Bool) -> some View {
         controlsContent(usesCompactLayout: usesCompactLayout)
-        .accessibilityHidden(showOnboarding || viewModel.isImportingSong || isPurchaseRequired)
-        .frame(maxWidth: 760)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 12)
-        .padding(.bottom, safeAreaBottom)
+            .accessibilityHidden(showOnboarding || viewModel.isImportingSong)
+            .frame(maxWidth: 760)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
     }
 
     private func controlsContent(usesCompactLayout: Bool) -> some View {
@@ -717,6 +889,7 @@ struct PracticeView: View {
             },
             onToggleFreestylePlayback: handleFreestylePlaybackToggle,
             onRemoveFreestyleAudio: handleRemoveFreestyleAudio,
+            onDeleteRecording: handleDeleteSelectedRecording,
             onToggleSynthesizedCover: handleSynthesizedCoverToggle
         )
     }
@@ -746,8 +919,7 @@ struct PracticeView: View {
     private func requestMicPermissionFromOnboarding() {
         viewModel.audioService.requestPermission { granted in
             guard granted else {
-                micAlertMessage = "Microphone access is required to detect notes. Enable it in Settings."
-                showMicAlert = true
+                permissionAlertMessage = "Microphone access is required to detect notes. Enable it in Settings."
                 return
             }
 
@@ -758,8 +930,7 @@ struct PracticeView: View {
                     showOnboarding = false
                     playCallAndResponseReferenceIfNeeded()
                 } catch {
-                    micAlertMessage = "Could not start audio input: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
                 }
             }
         }
@@ -770,33 +941,33 @@ struct PracticeView: View {
         showOnboarding = false
     }
 
-    private func handleAudioToggle(autoHideOnStart: Bool = false) {
+    private func handleAudioToggle(triggerCallAndResponse: Bool = false) {
         if viewModel.isAudioRunning {
+            callAndResponseTask?.cancel()
+            viewModel.stopCurrentReferenceNote()
             viewModel.audioService.stop()
             return
         }
 
         viewModel.audioService.requestPermission { granted in
             guard granted else {
-                micAlertMessage = "Microphone access is required to start listening. Enable it in Settings."
-                showMicAlert = true
+                permissionAlertMessage = "Microphone access is required to start listening. Enable it in Settings."
                 return
             }
 
             Task { @MainActor in
                 do {
                     try await viewModel.audioService.start()
-                    if autoHideOnStart { playCallAndResponseReferenceIfNeeded() }
+                    if triggerCallAndResponse { playCallAndResponseReferenceIfNeeded() }
                 } catch {
-                    micAlertMessage = "Could not start audio input: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
                 }
             }
         }
     }
 
     private func handleControlsStartStop() {
-        handleAudioToggle(autoHideOnStart: true)
+        handleAudioToggle(triggerCallAndResponse: true)
     }
 
     private func handleFreestyleModeToggle() {
@@ -805,8 +976,7 @@ struct PracticeView: View {
                 do {
                     try viewModel.stopFreestyleRecordingAndSave()
                 } catch {
-                    micAlertMessage = "Could not finish recording: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not finish recording: \(error.localizedDescription)"
                 }
             }
             viewModel.exitFreestyleMode()
@@ -822,59 +992,56 @@ struct PracticeView: View {
             do {
                 try viewModel.stopFreestyleRecordingAndSave()
             } catch {
-                micAlertMessage = "Could not save freestyle recording: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not save freestyle recording: \(error.localizedDescription)"
             }
             return
         }
 
-        ensureAudioReady {
+        ensureAudioReady(permissionMessage: "Microphone access is required to record freestyle sessions. Enable it in Settings.") {
             do {
                 try await viewModel.startFreestyleRecording()
+            } catch is CancellationError {
+                return
             } catch {
-                micAlertMessage = "Could not start freestyle recording: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not start freestyle recording: \(error.localizedDescription)"
             }
         }
     }
 
     private func requestMusicLibraryAccess() {
-        guard !isPurchaseRequired else { return }
+        guard !viewModel.requiresImportUnlock else { return }
         MPMediaLibrary.requestAuthorization { status in
             DispatchQueue.main.async {
-                guard !isPurchaseRequired else { return }
+                guard !viewModel.requiresImportUnlock else { return }
                 if status == .authorized {
-                    isMusicLibraryPickerPresented = true
+                    presentSheet(.musicLibraryPicker)
                 } else {
-                    micAlertMessage = "Music Library access is required to choose local songs. Enable it in Settings, or import an audio file from Files instead."
-                    showMicAlert = true
+                    permissionAlertMessage = "Music Library access is required to choose local songs. Enable it in Settings, or import an audio file from Files instead."
                 }
             }
         }
     }
 
+    private var availableRecoveryID: UUID? {
+        guard scenePhase == .active, activeSheet == nil, !showOnboarding else { return nil }
+        return viewModel.recoverableSongTake?.id
+    }
+
     private func promptForReviewIfAppropriate(completed: Bool) {
-        guard completed, !isPurchaseRequired, !showOnboarding else { return }
-        queueReviewPrompt(for: .guidedPractice, delay: .seconds(2))
+        guard completed else { return }
+        let songID = viewModel.selectedSong?.id
+        queueReviewRequest(delay: .seconds(2)) {
+            viewModel.isPracticeComplete && viewModel.selectedSong?.id == songID
+        }
     }
 
-    private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-    }
-
-    private func queueReviewPrompt(
-        for moment: ReviewPromptMoment,
-        delay: Duration = .milliseconds(650)
+    private func queueReviewRequest(
+        delay: Duration = .milliseconds(650),
+        isStillRelevant: @escaping @MainActor () -> Bool = { true }
     ) {
-        let version = currentAppVersion
-        guard reviewPromptedVersion != version,
-              offeredReviewVersion(for: moment) != version,
-              reviewPromptMoment == nil,
-              hasSeenOnboarding,
-              !showOnboarding,
-              !isPurchaseRequired else { return }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        guard reviewPromptedVersion != version, hasSeenOnboarding, !showOnboarding else { return }
 
-        // Only a completed activity outside the tour can schedule a review offer.
         pendingReviewPromptTask?.cancel()
         pendingReviewPromptTask = Task { @MainActor in
             do {
@@ -884,41 +1051,21 @@ struct PracticeView: View {
             }
             guard scenePhase == .active,
                   reviewPromptedVersion != version,
-                  offeredReviewVersion(for: moment) != version,
-                  reviewPromptMoment == nil,
+                  activeSheet == nil,
                   !showOnboarding,
-                  !isPurchaseRequired else { return }
-            markReviewOffered(moment, version: version)
-            reviewPromptMoment = moment
-        }
-    }
-
-    private func requestAppStoreReview(from moment: ReviewPromptMoment) {
-        let version = currentAppVersion
-        markReviewOffered(moment, version: version)
-        reviewPromptedVersion = version
-        reviewPromptMoment = nil
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(700))
-            guard scenePhase == .active, !isPurchaseRequired, !showOnboarding else { return }
+                  !viewModel.requiresImportUnlock,
+                  !viewModel.isImportingSong,
+                  !viewModel.isFreestyleRecording,
+                  !showRecoveryAlert,
+                  isStillRelevant() else { return }
+            reviewPromptedVersion = version
+            #if DEBUG
+            if UITestFixtures.observesReviewRequests {
+                interceptedReviewRequestCount += 1
+                return
+            }
+            #endif
             requestReview()
-        }
-    }
-
-    private func offeredReviewVersion(for moment: ReviewPromptMoment) -> String {
-        switch moment {
-        case .freestyle: reviewFreestyleOfferedVersion
-        case .songImport: reviewImportOfferedVersion
-        case .guidedPractice: reviewGuidedOfferedVersion
-        }
-    }
-
-    private func markReviewOffered(_ moment: ReviewPromptMoment, version: String) {
-        switch moment {
-        case .freestyle: reviewFreestyleOfferedVersion = version
-        case .songImport: reviewImportOfferedVersion = version
-        case .guidedPractice: reviewGuidedOfferedVersion = version
         }
     }
 
@@ -928,24 +1075,22 @@ struct PracticeView: View {
         if viewModel.isRecordingSong {
             do {
                 try viewModel.stopSongRecordingAndAnalyze()
-                isSongRecorderPresented = false
+                activeSheet = nil
             } catch {
-                micAlertMessage = "Could not finish the song recording: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not finish the song recording: \(error.localizedDescription)"
             }
             return
         }
 
         isStartingSongRecording = true
         viewModel.audioService.requestPermission { granted in
-            guard isSongRecorderPresented else {
+            guard activeSheet == .songRecorder else {
                 isStartingSongRecording = false
                 return
             }
             guard granted else {
                 isStartingSongRecording = false
-                micAlertMessage = "Microphone access is required to record a playing song. Enable it in Settings."
-                showMicAlert = true
+                permissionAlertMessage = "Microphone access is required to record a playing song. Enable it in Settings."
                 return
             }
             songRecordingStartTask = Task { @MainActor in
@@ -957,7 +1102,7 @@ struct PracticeView: View {
                     try Task.checkCancellation()
                     try await viewModel.startSongRecording(title: recordedSongTitle)
                     try Task.checkCancellation()
-                    guard isSongRecorderPresented else {
+                    guard activeSheet == .songRecorder else {
                         viewModel.cancelSongRecording()
                         return
                     }
@@ -966,8 +1111,7 @@ struct PracticeView: View {
                         viewModel.cancelSongRecording()
                     }
                 } catch {
-                    micAlertMessage = "Could not start song recording: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not start song recording: \(error.localizedDescription)"
                 }
             }
         }
@@ -989,8 +1133,7 @@ struct PracticeView: View {
             do {
                 try await viewModel.playSelectedFreestyleAudio()
             } catch {
-                micAlertMessage = "Could not play recording: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not play recording: \(error.localizedDescription)"
             }
         }
     }
@@ -1005,8 +1148,7 @@ struct PracticeView: View {
             do {
                 try await viewModel.playCurrentReferenceNote()
             } catch {
-                micAlertMessage = "Could not play the reference note: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not play the reference note: \(error.localizedDescription)"
             }
         }
     }
@@ -1021,8 +1163,7 @@ struct PracticeView: View {
             do {
                 try await viewModel.playSelectedSynthesizedCover()
             } catch {
-                micAlertMessage = "Could not play the harmonica cover: \(error.localizedDescription)"
-                showMicAlert = true
+                errorAlertMessage = "Could not play the harmonica cover: \(error.localizedDescription)"
             }
         }
     }
@@ -1033,21 +1174,27 @@ struct PracticeView: View {
             try viewModel.selectSongForGuidedPractice(song)
             return true
         } catch {
-            micAlertMessage = "Could not finish the freestyle recording: \(error.localizedDescription)"
-            showMicAlert = true
+            errorAlertMessage = "Could not finish the freestyle recording: \(error.localizedDescription)"
             return false
         }
     }
 
     private func prepareRename(_ song: HarmonicaSong) {
-        guard selectSongForPractice(song) else { return }
-        guard let recording = viewModel.selectedRecording else { return }
+        guard let recording = viewModel.recording(for: song) else { return }
+        pendingRenameRecordingID = recording.id
         renameText = recording.title
         showRenamePrompt = true
     }
 
     private func prepareDelete(_ song: HarmonicaSong) {
-        guard selectSongForPractice(song) else { return }
+        guard let recording = viewModel.recording(for: song) else { return }
+        pendingDeleteRecordingID = recording.id
+        showDeleteRecordingConfirm = true
+    }
+
+    private func handleDeleteSelectedRecording() {
+        guard let recording = viewModel.selectedRecording else { return }
+        pendingDeleteRecordingID = recording.id
         showDeleteRecordingConfirm = true
     }
 
@@ -1056,7 +1203,10 @@ struct PracticeView: View {
         showRemoveAudioConfirm = true
     }
 
-    private func ensureAudioReady(onReady: @escaping @MainActor () async -> Void) {
+    private func ensureAudioReady(
+        permissionMessage: String,
+        onReady: @escaping @MainActor () async -> Void
+    ) {
         if viewModel.isAudioRunning {
             Task { @MainActor in await onReady() }
             return
@@ -1064,8 +1214,7 @@ struct PracticeView: View {
 
         viewModel.audioService.requestPermission { granted in
             guard granted else {
-                micAlertMessage = "Microphone access is required to record freestyle sessions. Enable it in Settings."
-                showMicAlert = true
+                permissionAlertMessage = permissionMessage
                 return
             }
 
@@ -1074,26 +1223,33 @@ struct PracticeView: View {
                     try await viewModel.audioService.start()
                     await onReady()
                 } catch {
-                    micAlertMessage = "Could not start audio input: \(error.localizedDescription)"
-                    showMicAlert = true
+                    errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
                 }
             }
         }
     }
 
     private func autoCalibrateSensitivity() {
-        ensureAudioReady {
+        ensureAudioReady(
+            permissionMessage: "Microphone access is required to calibrate sensitivity. Enable it in Settings."
+        ) {
             viewModel.startSensitivityCalibration()
         }
     }
 
     private func playCallAndResponseReferenceIfNeeded() {
+        callAndResponseTask?.cancel()
+        callAndResponseTask = nil
         guard callAndResponseEnabled, viewModel.isAudioRunning,
               !viewModel.isFreestyleMode, !viewModel.isPracticeComplete else { return }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(200))
+        callAndResponseTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(200))
+            } catch {
+                return
+            }
             guard callAndResponseEnabled, viewModel.isAudioRunning,
-                  !viewModel.isPracticeComplete else { return }
+                  !viewModel.isFreestyleMode, !viewModel.isPracticeComplete else { return }
             try? await viewModel.playCurrentReferenceNote()
         }
     }
@@ -1114,13 +1270,8 @@ struct PracticeView: View {
             viewModel.selectedLayout = layout
         }
         if let savedSong = viewModel.songs.first(where: { $0.id == storedSelectedSongID }) {
-            viewModel.selectedSong = savedSong
+            viewModel.restoreSavedSongSelection(savedSong)
         }
-    }
-
-    private func presentAfterAddSheet(_ presentation: @escaping @MainActor @Sendable () -> Void) {
-        showAddSongOptions = false
-        DispatchQueue.main.async(execute: presentation)
     }
 
     private func openAppSettings() {
@@ -1147,102 +1298,10 @@ struct PracticeView: View {
     }
 }
 
-private enum ReviewPromptMoment: String, Identifiable {
-    case freestyle
-    case songImport
-    case guidedPractice
-
-    var id: String { rawValue }
-
-    var icon: String {
-        switch self {
-        case .freestyle: "waveform"
-        case .songImport: "music.note.list"
-        case .guidedPractice: "checkmark.circle.fill"
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .freestyle: "Enjoying Freestyle?"
-        case .songImport: "Your song is ready"
-        case .guidedPractice: "Nice practice session"
-        }
-    }
-
-    var message: String {
-        switch self {
-        case .freestyle:
-            "If capturing your own playing feels useful, share a quick review on the App Store."
-        case .songImport:
-            "If adding your own music makes practice better, tell other learners in a quick review."
-        case .guidedPractice:
-            "If Harmonica Learner is helping you improve, a quick review would mean a lot."
-        }
-    }
-}
-
-private struct ReviewCallToActionSheet: View {
-    let moment: ReviewPromptMoment
-    let onReview: () -> Void
-    let onNotNow: () -> Void
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                Image(systemName: moment.icon)
-                    .font(.system(size: 42, weight: .semibold))
-                    .foregroundStyle(AppColors.cyanAccent)
-                    .frame(width: 76, height: 76)
-                    .background(Circle().fill(Color.white.opacity(0.08)))
-                    .accessibilityHidden(true)
-
-                VStack(spacing: 8) {
-                    Text("ENJOYING HARMONICA LEARNER?")
-                        .font(AppTypography.sectionLabel)
-                        .foregroundStyle(AppColors.cyanAccent)
-                        .multilineTextAlignment(.center)
-
-                    Text(moment.title)
-                        .font(AppTypography.title)
-                        .foregroundStyle(AppColors.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(moment.message)
-                        .font(AppTypography.body)
-                        .foregroundStyle(AppColors.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Button(action: onReview) {
-                    Label("Review Harmonica", systemImage: "star.fill")
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(StudioControlButtonStyle(isProminent: true, tint: AppGradients.primary))
-                .accessibilityIdentifier("reviewAppButton")
-
-                Button("Not Now", action: onNotNow)
-                    .font(AppTypography.bodyStrong)
-                    .foregroundStyle(AppColors.textSecondary)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("reviewNotNowButton")
-            }
-            .frame(maxWidth: 520)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
-            .padding(.bottom, 32)
-        }
-        .background(AppColors.backgroundDeep.ignoresSafeArea())
-        .accessibilityAddTraits(.isModal)
-    }
-}
-
 private struct AddPracticeSongSheet: View {
     @Environment(\.dismiss) private var dismiss
     let libraryImportCount: Int
+    let hasFullAccess: Bool
     let onChooseFile: () -> Void
     let onChooseMusic: () -> Void
     let onRecordSong: () -> Void
@@ -1259,7 +1318,7 @@ private struct AddPracticeSongSheet: View {
                 )
                 sourceRow(
                     title: "Music Library",
-                    detail: "Choose downloaded, unprotected music owned by you. \(min(libraryImportCount, LibraryImportAllowance.freeSongCount)) of \(LibraryImportAllowance.freeSongCount) free imports used.",
+                    detail: "Choose downloaded, unprotected music owned by you.",
                     icon: "music.note.list",
                     action: onChooseMusic
                 )
@@ -1275,6 +1334,12 @@ private struct AddPracticeSongSheet: View {
                     icon: "link",
                     action: onPasteLink
                 )
+            }
+            .safeAreaInset(edge: .bottom) {
+                Text(hasFullAccess ? "Unlimited song imports unlocked" : "\(min(libraryImportCount, LibraryImportAllowance.freeSongCount)) of 5 free song imports used. More imports require a one-time purchase.")
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .padding()
             }
             .navigationTitle("Add Practice Song")
             .navigationBarTitleDisplayMode(.inline)
@@ -1307,12 +1372,23 @@ private struct AddPracticeSongSheet: View {
     }
 }
 
+private struct InputLevelCaptionView: View {
+    @ObservedObject var audioService: AudioEngineService
+
+    var body: some View {
+        Text("Keep the room quiet while calibration samples 1.5 seconds. Current input level: \(String(format: "%.0f%%", min(1, audioService.amplitude / 0.2) * 100)).")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
 private struct PracticeSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var selectedLayout: HarmonicaLayout
     @Binding var sensitivity: Double
     @Binding var callAndResponseEnabled: Bool
-    @ObservedObject var audioService: AudioEngineService
+    let audioService: AudioEngineService
+    @ObservedObject var fullAccessStore: FullAccessStore
     let isCalibrating: Bool
     let onAutoCalibrate: () -> Void
     let onShowQuickStart: () -> Void
@@ -1350,9 +1426,30 @@ private struct PracticeSetupSheet: View {
                         )
                     }
                     .disabled(isCalibrating)
-                    Text("Keep the room quiet while calibration samples 1.5 seconds. Current input level: \(String(format: "%.0f%%", min(1, audioService.amplitude / 0.2) * 100)).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    InputLevelCaptionView(audioService: audioService)
+                }
+
+                Section("Full Access") {
+                    if fullAccessStore.hasFullAccess {
+                        Label("Unlimited song imports unlocked", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(AppColors.hitGradientStart)
+                    } else {
+                        Button {
+                            Task { await fullAccessStore.restore() }
+                        } label: {
+                            Label(
+                                fullAccessStore.isBusy ? "Restoring Purchase…" : "Restore Purchase",
+                                systemImage: "arrow.clockwise"
+                            )
+                        }
+                        .disabled(fullAccessStore.isBusy)
+
+                        if let error = fullAccessStore.errorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Section("Help") {

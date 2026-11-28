@@ -21,15 +21,15 @@ final class PracticeJourneysUITests: XCTestCase {
         app.buttons["onboardingSkipButton"].tap()
 
         XCTAssertTrue(app.buttons["Practice setup"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["reviewAppButton"].waitForExistence(timeout: 3))
+        XCTAssertEqual(reviewStatus(in: app).value as? String, "unrequested:0")
         app.buttons["Practice setup"].tap()
         app.buttons["Show Quick Start"].tap()
         XCTAssertTrue(app.staticTexts["Pick your track"].waitForExistence(timeout: 5))
         app.buttons["onboardingSkipButton"].tap()
-        XCTAssertFalse(app.buttons["reviewAppButton"].waitForExistence(timeout: 3))
+        XCTAssertEqual(reviewStatus(in: app).value as? String, "unrequested:0")
     }
 
-    func testCompletedSongOffersReviewOncePerVersion() {
+    func testCompletedSongRequestsReviewOncePerVersion() {
         let app = launchApp(seedRecording: true)
         app.buttons["Practice library"].tap()
         let search = app.searchFields.firstMatch
@@ -38,28 +38,30 @@ final class PracticeJourneysUITests: XCTestCase {
         search.typeText("UI Test Session")
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "UI Test Session")).firstMatch.tap()
         XCTAssertTrue(app.staticTexts["1/2"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["reviewAppButton"].exists)
+        XCTAssertEqual(reviewStatus(in: app).value as? String, "unrequested:0")
         app.buttons["Skip"].tap()
-        XCTAssertFalse(app.buttons["reviewAppButton"].exists)
+        XCTAssertEqual(reviewStatus(in: app).value as? String, "unrequested:0")
         app.buttons["Skip"].tap()
-        XCTAssertTrue(app.staticTexts["Nice practice session"].waitForExistence(timeout: 5))
-        app.buttons["reviewNotNowButton"].tap()
+        assertReviewStatus("requested:1", in: app)
         app.buttons["Restart"].tap()
         app.buttons["Skip"].tap()
         app.buttons["Skip"].tap()
-        XCTAssertFalse(app.buttons["reviewAppButton"].waitForExistence(timeout: 3))
+        assertReviewStatusDoesNotChange("requested:1", in: app)
 
         app.terminate()
-        app.launchArguments = ["-hasSeenPracticeOnboarding", "YES", "-libraryImport.successfulCount", "0"]
+        app.launchArguments = [
+            "-hasSeenPracticeOnboarding", "YES", "-libraryImport.successfulCount", "0",
+            "-ui-test-observe-review-requests"
+        ]
         app.launch()
         XCTAssertTrue(app.buttons["Restart"].waitForExistence(timeout: 10))
         app.buttons["Restart"].tap()
         app.buttons["Skip"].tap()
         app.buttons["Skip"].tap()
-        XCTAssertFalse(app.buttons["reviewAppButton"].waitForExistence(timeout: 3))
+        assertReviewStatusDoesNotChange("requested:0", in: app)
     }
 
-    func testSavedFreestyleSessionOffersReview() {
+    func testSavedFreestyleSessionRequestsReview() {
         let app = launchApp()
         addUIInterruptionMonitor(withDescription: "Microphone access") { alert in
             guard alert.buttons["Allow"].exists else { return false }
@@ -68,7 +70,7 @@ final class PracticeJourneysUITests: XCTestCase {
         }
         XCTAssertTrue(app.buttons["Freestyle"].waitForExistence(timeout: 10))
         app.buttons["Freestyle"].tap()
-        XCTAssertFalse(app.buttons["reviewAppButton"].waitForExistence(timeout: 3))
+        XCTAssertEqual(reviewStatus(in: app).value as? String, "unrequested:0")
         app.buttons["Record Freestyle"].tap()
         let stop = app.buttons["Stop & Save"]
         if !stop.waitForExistence(timeout: 2) { app.tap() }
@@ -79,9 +81,7 @@ final class PracticeJourneysUITests: XCTestCase {
         )
         XCTAssertEqual(XCTWaiter.wait(for: [recordedLongEnough], timeout: 5), .completed)
         stop.tap()
-        XCTAssertTrue(app.staticTexts["Enjoying Freestyle?"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["reviewAppButton"].exists)
-        app.buttons["reviewNotNowButton"].tap()
+        assertReviewStatus("requested:1", in: app)
     }
 
     func testMicrophoneGraphStartsPausesAndRestartsAfterReferencePlayback() {
@@ -98,6 +98,9 @@ final class PracticeJourneysUITests: XCTestCase {
         start.tap()
         if !pause.waitForExistence(timeout: 2) { app.tap() }
         XCTAssertTrue(pause.waitForExistence(timeout: 10))
+        app.buttons["Hear target note"].tap()
+        XCTAssertTrue(app.buttons["Hear target note"].waitForExistence(timeout: 5))
+        XCTAssertTrue(pause.isHittable)
         pause.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         app.buttons["Hear target note"].tap()
@@ -302,11 +305,22 @@ final class PracticeJourneysUITests: XCTestCase {
         }
     }
 
-    func testFifthMusicLibraryImportShowsPurchaseGate() {
+    func testImportLimitKeepsPracticeAvailableAndAllowsDismissingPurchase() {
         let app = launchApp(musicLibraryImportCount: 5)
-        XCTAssertTrue(app.staticTexts["Keep the music going"].waitForExistence(timeout: 15))
+        let library = app.buttons["Practice library"]
+        XCTAssertTrue(library.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["Keep the music going"].exists)
+        attachScreen(app, name: "App Store practice")
+        library.tap()
+        app.buttons["Add Song"].tap()
+        XCTAssertTrue(app.navigationBars["Add Practice Song"].waitForExistence(timeout: 5))
+        app.buttons.containing(.staticText, identifier: "Audio File").firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Keep the music going"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Restore Purchase"].exists)
-        XCTAssertFalse(app.buttons["Practice library"].exists)
+        attachScreen(app, name: "Unlimited imports purchase review")
+        app.buttons["Continue Practicing"].tap()
+        XCTAssertTrue(library.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Start Practice"].isHittable)
     }
 
     func testPracticeNavigationRemainsUsableAtAccessibilityTextSize() {
@@ -471,9 +485,7 @@ final class PracticeJourneysUITests: XCTestCase {
         let app = launchApp(extraLaunchArguments: ["-ui-test-import-chord"])
         let context = app.staticTexts["source-chord-context"]
         XCTAssertTrue(context.waitForExistence(timeout: 20))
-        XCTAssertTrue(app.staticTexts["Your song is ready"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["reviewAppButton"].exists)
-        app.buttons["reviewNotNowButton"].tap()
+        assertReviewStatus("requested:1", in: app)
         XCTAssertTrue(context.label.contains("C5 · E5 · G5"))
         XCTAssertTrue(app.staticTexts["Concert pitch C5"].exists)
         app.buttons["Skip"].tap()
@@ -513,12 +525,30 @@ final class PracticeJourneysUITests: XCTestCase {
         app.launchArguments = [
             "-hasSeenPracticeOnboarding", hasSeenOnboarding ? "YES" : "NO",
             "-libraryImport.successfulCount", String(musicLibraryImportCount),
-            "-ui-test-reset-review-prompts"
+            "-ui-test-reset-review-prompts",
+            "-ui-test-observe-review-requests"
         ]
         if seedRecording { app.launchArguments.append("-ui-test-seed-recording") }
         app.launchArguments.append(contentsOf: extraLaunchArguments)
         app.launch()
         return app
+    }
+
+    private func reviewStatus(in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "review-request-status").firstMatch
+    }
+
+    private func assertReviewStatus(_ value: String, in app: XCUIApplication) {
+        let predicate = NSPredicate(format: "exists == true AND value == %@", value)
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: reviewStatus(in: app))
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
+    }
+
+    private func assertReviewStatusDoesNotChange(_ value: String, in app: XCUIApplication) {
+        let predicate = NSPredicate(format: "exists == true AND value != %@", value)
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: reviewStatus(in: app))
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 3), .timedOut)
+        XCTAssertEqual(reviewStatus(in: app).value as? String, value)
     }
 
     private func assertMainPracticeFits(in app: XCUIApplication) {
