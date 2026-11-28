@@ -288,6 +288,43 @@ final class ImportedSongAnalyzerTests: XCTestCase {
         XCTAssertTrue(store.loadAll().isEmpty)
     }
 
+    func testChordTonesSnappingToSamePlayablePitchAreDeduplicated() {
+        let c5 = NoteMapper.frequency(for: "C5")!
+        let cSharp5 = NoteMapper.frequency(for: "C#5")!
+        let d5 = NoteMapper.frequency(for: "D5")!
+        let e5 = NoteMapper.frequency(for: "E5")!
+        let f5 = NoteMapper.frequency(for: "F5")!
+        let g5 = NoteMapper.frequency(for: "G5")!
+        let a5 = NoteMapper.frequency(for: "A5")!
+        let b5 = NoteMapper.frequency(for: "B5")!
+        let arrangement = HarmonicaArrangement.make(
+            from: [
+                PitchObservation(frequencies: [d5], duration: 0.2),
+                PitchObservation(frequencies: [e5], duration: 0.2),
+                PitchObservation(frequencies: [f5], duration: 0.2),
+                PitchObservation(frequencies: [g5], duration: 0.2),
+                PitchObservation(frequencies: [a5], duration: 0.2),
+                PitchObservation(frequencies: [b5], duration: 0.2),
+                PitchObservation(frequencies: [c5, cSharp5], duration: 0.5)
+            ],
+            layout: .diatonicC
+        )
+
+        XCTAssertEqual(arrangement.summary.transpositionSemitones, 0)
+        XCTAssertEqual(arrangement.notes.last?.note, "C5")
+        XCTAssertEqual(arrangement.notes.last?.sourceNotes, ["C5", "C#5"])
+        XCTAssertEqual(arrangement.notes.filter { $0.sourceNotes == ["C5", "C#5"] }.count, 1)
+        XCTAssertEqual(arrangement.summary.detectedChordCount, 1)
+    }
+
+    func testArrangementSummaryExplanationUsesCorrectSingularAndPluralUnits() {
+        let singular = HarmonicaArrangementSummary(transpositionSemitones: 1, detectedChordCount: 1, octaveShift: -1)
+        XCTAssertEqual(
+            singular.explanation,
+            "Approximate arrangement • Transposed +1 semitone • Register -1 octave • 1 chord group played as arpeggios"
+        )
+    }
+
     private func makeToneFile(duration: TimeInterval) throws -> URL {
         try makeAudioFile(duration: duration, frequencies: [523.251])
     }

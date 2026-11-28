@@ -7,11 +7,14 @@ nonisolated struct HarmonicaArrangementSummary: Codable, Hashable {
     var octaveShift: Int = 0
 
     var explanation: String {
+        let semitoneUnit = abs(transpositionSemitones) == 1 ? "semitone" : "semitones"
         let shift = transpositionSemitones == 0
             ? "Transposed 0 semitones"
-            : "Transposed \(transpositionSemitones > 0 ? "+" : "")\(transpositionSemitones) semitones"
-        let register = octaveShift == 0 ? "" : " • Register \(octaveShift > 0 ? "+" : "")\(octaveShift) octaves"
-        return "Approximate arrangement • \(shift)\(register) • \(detectedChordCount) chord groups played as arpeggios"
+            : "Transposed \(transpositionSemitones > 0 ? "+" : "")\(transpositionSemitones) \(semitoneUnit)"
+        let octaveUnit = abs(octaveShift) == 1 ? "octave" : "octaves"
+        let register = octaveShift == 0 ? "" : " • Register \(octaveShift > 0 ? "+" : "")\(octaveShift) \(octaveUnit)"
+        let chordUnit = detectedChordCount == 1 ? "chord group" : "chord groups"
+        return "Approximate arrangement • \(shift)\(register) • \(detectedChordCount) \(chordUnit) played as arpeggios"
     }
 }
 
@@ -87,7 +90,10 @@ nonisolated struct HarmonicaArrangement {
         var chordCount = 0
         for run in stable {
             let sourceNames = run.pitches.compactMap { NoteMapper.pitch(for: NoteMapper.frequency(forMidi: $0))?.fullName }
-            let playable = run.pitches.compactMap { layout.playableNote(forMIDI: $0 + shift + octaveShift * 12) }
+            var seenPlayable: Set<String> = []
+            let playable = run.pitches
+                .compactMap { layout.playableNote(forMIDI: $0 + shift + octaveShift * 12) }
+                .filter { seenPlayable.insert($0).inserted }
             // A short chord becomes a short arpeggio, never a single unrelated root.
             // Slow the cover only when a group would require faster than 12.5 notes/second.
             let noteDuration = max(0.08, run.duration / Double(max(1, playable.count)))
