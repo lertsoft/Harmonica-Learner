@@ -5,12 +5,12 @@
   ],
   "products" : [
     {
-      "displayPrice" : "4.99",
+      "displayPrice" : "5.00",
       "familyShareable" : false,
       "internalID" : "FULLACCESS01",
       "localizations" : [
         {
-          "description" : "Continue practicing and importing songs after the five-song Music Library trial.",
+          "description" : "Unlock unlimited song imports after your first five free imports.",
           "displayName" : "Harmonica Learner Full Access",
           "locale" : "en_US"
         }
