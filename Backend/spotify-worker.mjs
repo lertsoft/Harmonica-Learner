@@ -88,6 +88,9 @@ export default {
     } catch {
       return json({ error: "Invalid JSON" }, 400);
     }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return json({ error: "Invalid JSON payload" }, 400);
+    }
     if (payload.provider !== "spotify") {
       return json({ error: "This deployment only supports Spotify Audio Analysis" }, 422);
     }

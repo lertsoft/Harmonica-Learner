@@ -77,6 +77,21 @@ test("request boundary rejects unauthorized, unsupported, and misleading links b
       [request(trackURL, { provider: "youtube" }), 422],
       [request("https://open.spotify.com.evil.example/track/11dFghVXANMlKmJXsNCbNl"), 400],
       [request("https://open.spotify.com/album/11dFghVXANMlKmJXsNCbNl"), 400],
+      [new Request("https://worker.example/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer app-token" },
+        body: "null",
+      }), 400],
+      [new Request("https://worker.example/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer app-token" },
+        body: "[]",
+      }), 400],
+      [new Request("https://worker.example/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer app-token" },
+        body: "\"spotify\"",
+      }), 400],
     ];
     for (const [incoming, status] of cases) {
       const response = await worker.fetch(incoming, env);
