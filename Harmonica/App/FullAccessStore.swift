@@ -10,35 +10,62 @@ final class FullAccessStore: ObservableObject {
     @Published private(set) var hasFullAccess = false
     @Published private(set) var hasCheckedEntitlement = false
     @Published private(set) var isBusy = false
+    @Published private(set) var isLoadingProduct = false
     @Published var errorMessage: String?
 
+    private var startupTask: Task<Void, Never>?
+    private var productLoadTask: Task<Void, Never>?
+    private var transactionUpdatesTask: Task<Void, Never>?
+
     init() {
-        Task {
-            await refreshEntitlement()
-            await loadProduct()
+        startupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.refreshEntitlement()
+            guard !Task.isCancelled else { return }
+            await self.loadProduct()
         }
-        Task {
+        transactionUpdatesTask = Task { [weak self] in
             for await update in Transaction.updates {
-                if case .verified(let transaction) = update {
+                guard let self, !Task.isCancelled else { return }
+                if case .verified(let transaction) = update,
+                   transaction.productID == Self.productID {
+                    await self.refreshEntitlement()
                     await transaction.finish()
                 }
-                await refreshEntitlement()
             }
         }
     }
 
+    deinit {
+        startupTask?.cancel()
+        productLoadTask?.cancel()
+        transactionUpdatesTask?.cancel()
+    }
+
     func loadProduct() async {
-        do {
-            product = try await Product.products(for: [Self.productID])
-                .first(where: { $0.type == .nonConsumable })
-            if product == nil {
-                errorMessage = "The purchase is not available yet. Please try again later."
-            } else {
-                errorMessage = nil
-            }
-        } catch {
-            errorMessage = "Could not load the purchase: \(error.localizedDescription)"
+        if let existing = productLoadTask {
+            await existing.value
+            return
         }
+        isLoadingProduct = true
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                self.product = try await Product.products(for: [Self.productID])
+                    .first(where: { $0.type == .nonConsumable })
+                if self.product == nil {
+                    self.errorMessage = "The purchase is not available yet. Please try again later."
+                } else {
+                    self.errorMessage = nil
+                }
+            } catch {
+                self.errorMessage = "Could not load the purchase: \(error.localizedDescription)"
+            }
+        }
+        productLoadTask = task
+        await task.value
+        productLoadTask = nil
+        isLoadingProduct = false
     }
 
     func refreshEntitlement() async {
@@ -55,6 +82,8 @@ final class FullAccessStore: ObservableObject {
     }
 
     func purchase() async {
+        guard !isBusy else { return }
+        errorMessage = nil
         guard let product else {
             await loadProduct()
             return
@@ -65,8 +94,8 @@ final class FullAccessStore: ObservableObject {
             switch try await product.purchase() {
             case .success(let verification):
                 if case .verified(let transaction) = verification {
-                    await transaction.finish()
                     await refreshEntitlement()
+                    await transaction.finish()
                 } else {
                     errorMessage = "The purchase could not be verified. Please try restoring purchases."
                 }
@@ -83,6 +112,8 @@ final class FullAccessStore: ObservableObject {
     }
 
     func restore() async {
+        guard !isBusy else { return }
+        errorMessage = nil
         isBusy = true
         defer { isBusy = false }
         do {
