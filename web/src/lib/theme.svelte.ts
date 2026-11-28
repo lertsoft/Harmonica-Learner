@@ -1,5 +1,9 @@
 export type Theme = 'dark' | 'light';
 
+function isTheme(value: string | null): value is Theme {
+	return value === 'light' || value === 'dark';
+}
+
 class ThemeState {
 	current = $state<Theme>('dark');
 	private initialized = false;
@@ -12,11 +16,11 @@ class ThemeState {
 		try {
 			const params = new URLSearchParams(window.location.search);
 			const tParam = params.get('theme');
-			if (tParam === 'light' || tParam === 'dark') {
+			if (isTheme(tParam)) {
 				initial = tParam;
 			} else {
 				const saved = localStorage.getItem('harmonica_theme');
-				if (saved === 'light' || saved === 'dark') {
+				if (isTheme(saved)) {
 					initial = saved;
 				} else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
 					initial = 'light';
@@ -26,12 +30,14 @@ class ThemeState {
 			// Storage access can fail in privacy-restricted environments
 		}
 
-		this.setTheme(initial);
+		// Apply initial / OS-detected theme without writing localStorage so OS theme changes remain live.
+		this.applyTheme(initial, false);
 
-		// Synchronize theme changes across open browser tabs
+		// Synchronize explicit theme changes across open browser tabs
 		window.addEventListener('storage', (e) => {
-			if (e.key === 'harmonica_theme' && (e.newValue === 'light' || e.newValue === 'dark')) {
-				this.setTheme(e.newValue);
+			const override = new URLSearchParams(window.location.search).get('theme');
+			if (e.key === 'harmonica_theme' && !isTheme(override) && isTheme(e.newValue)) {
+				this.applyTheme(e.newValue, false);
 			}
 		});
 
@@ -39,49 +45,57 @@ class ThemeState {
 		if (window.matchMedia) {
 			const mql = window.matchMedia('(prefers-color-scheme: light)');
 			mql.addEventListener('change', (e) => {
-				let hasSaved: string | null = null;
+				const override = new URLSearchParams(window.location.search).get('theme');
+				if (isTheme(override)) return;
+				let saved: string | null = null;
 				try {
-					hasSaved = localStorage.getItem('harmonica_theme');
+					saved = localStorage.getItem('harmonica_theme');
 				} catch {}
-				if (!hasSaved) {
-					this.setTheme(e.matches ? 'light' : 'dark');
+				if (!isTheme(saved)) {
+					this.applyTheme(e.matches ? 'light' : 'dark', false);
 				}
 			});
 		}
 	}
 
-	setTheme(theme: Theme) {
+	private applyTheme(theme: Theme, persist: boolean) {
 		this.current = theme;
-		if (typeof window !== 'undefined') {
+		if (typeof window === 'undefined') return;
+
+		if (persist) {
 			try {
 				localStorage.setItem('harmonica_theme', theme);
 			} catch {}
-
-			const root = document.documentElement;
-			root.setAttribute('data-theme', theme);
-			if (theme === 'light') {
-				root.classList.add('theme-light');
-			} else {
-				root.classList.remove('theme-light');
-			}
-
-			const metaThemeColor = document.querySelector('meta[name="theme-color"]');
-			if (metaThemeColor) {
-				metaThemeColor.setAttribute('content', theme === 'light' ? '#fbfbf9' : '#0d111a');
-			}
-
-			const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
-			if (metaColorScheme) {
-				metaColorScheme.setAttribute('content', theme);
-			}
-
-			// Reflect theme in URL search parameter if one is already present
-			const url = new URL(window.location.href);
-			if (url.searchParams.has('theme')) {
-				url.searchParams.set('theme', theme);
-				window.history.replaceState({}, '', url.toString());
-			}
 		}
+
+		const root = document.documentElement;
+		root.setAttribute('data-theme', theme);
+		if (theme === 'light') {
+			root.classList.add('theme-light');
+		} else {
+			root.classList.remove('theme-light');
+		}
+
+		const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+		if (metaThemeColor) {
+			metaThemeColor.setAttribute('content', theme === 'light' ? '#fbfbf9' : '#0d111a');
+		}
+
+		const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+		if (metaColorScheme) {
+			metaColorScheme.setAttribute('content', theme);
+		}
+
+		// Reflect theme in URL search parameter if one is already present
+		const url = new URL(window.location.href);
+		if (persist && url.searchParams.has('theme')) {
+			url.searchParams.set('theme', theme);
+			window.history.replaceState(window.history.state, '', url.toString());
+		}
+	}
+
+	setTheme(theme: Theme) {
+		this.applyTheme(theme, true);
 	}
 
 	toggleTheme() {

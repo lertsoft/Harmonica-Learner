@@ -29,10 +29,11 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
-		// Ignore if typing in input
-		if ((e.target as HTMLElement)?.closest('input, textarea, select, button, a, summary, [contenteditable]')) return;
+		// Ignore if typing in input or activating another control inside the widget
+		if ((e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable]')) return;
 
 		if (e.code === 'Space') {
+			if ((e.target as HTMLElement)?.closest('button, a, summary')) return;
 			e.preventDefault();
 			direction = direction === 'blow' ? 'draw' : 'blow';
 			return;
@@ -48,9 +49,18 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<div class="harmonica-instrument" class:compact class:bubbly={variant === 'bubbly'} class:theme-light={theme === 'light'}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<div
+	class="harmonica-instrument"
+	class:compact
+	class:bubbly={variant === 'bubbly'}
+	class:theme-light={theme === 'light'}
+	tabindex="0"
+	role="region"
+	aria-label="Interactive 10-hole harmonica"
+	onkeydown={handleKeydown}
+>
 	<!-- Top Controls: Breath Direction & Status -->
 	<div class="harmonica-bar-header">
 		<div class="breath-toggle-group">
@@ -127,7 +137,7 @@
 	</div>
 
 	<div class="harmonica-tips">
-		<span>Tip: Use keys <strong>1–9, 0</strong> on keyboard or press <strong>Spacebar</strong> to flip Blow/Draw</span>
+		<span>Tip: Focus the harmonica and use keys <strong>1–9, 0</strong> or <strong>Spacebar</strong> to flip Blow/Draw</span>
 	</div>
 </div>
 
@@ -143,6 +153,12 @@
 		flex-direction: column;
 		gap: 12px;
 		user-select: none;
+		border-radius: 18px;
+	}
+
+	.harmonica-instrument:focus-visible {
+		outline: 2px solid rgba(59, 130, 246, 0.7);
+		outline-offset: 6px;
 	}
 
 	.harmonica-bar-header {
