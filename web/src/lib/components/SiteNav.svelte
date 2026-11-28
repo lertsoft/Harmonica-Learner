@@ -4,7 +4,7 @@
 	import { themeState } from "$lib/theme.svelte";
 
 	interface Props {
-		activePage?: "home" | "faq";
+		activePage?: "home" | "faq" | "privacy" | "support";
 	}
 
 	let { activePage = "home" }: Props = $props();
@@ -13,7 +13,7 @@
 <header class="bubbly-nav">
 	<div class="nav-wrapper">
 		<a
-			href={activePage === "faq" ? resolve("/") : "#top"}
+			href={activePage !== "home" ? resolve("/") : "#top"}
 			class="bubbly-brand"
 		>
 			<div class="brand-mascot-emoji">🎵</div>
@@ -25,10 +25,10 @@
 		</a>
 
 		<nav class="nav-links" aria-label="Main navigation">
-			<a href={activePage === "faq" ? `${resolve("/")}#how` : "#how"}
+			<a href={activePage !== "home" ? `${resolve("/")}#how` : "#how"}
 				>How It Works</a
 			>
-			<a href={activePage === "faq" ? `${resolve("/")}#songs` : "#songs"}
+			<a href={activePage !== "home" ? `${resolve("/")}#songs` : "#songs"}
 				>Songs</a
 			>
 			<a
@@ -38,6 +38,10 @@
 			>
 				FAQ
 			</a>
+			<a href={resolve("/support")} class:active={activePage === "support"}
+				aria-current={activePage === "support" ? "page" : undefined}>Support</a>
+			<a href={resolve("/privacy")} class:active={activePage === "privacy"}
+				aria-current={activePage === "privacy" ? "page" : undefined}>Privacy</a>
 		</nav>
 
 		<div class="nav-actions-group">
@@ -57,7 +61,7 @@
 			</button>
 			<a
 				href={APP_URL ||
-					(activePage === "faq"
+					(activePage !== "home"
 						? `${resolve("/")}#download`
 						: "#download")}
 				class="squishy-pill-cta"
@@ -263,9 +267,17 @@
 		transform: scale(0.96);
 	}
 
-	@media (max-width: 900px) {
+	@media (max-width: 1150px) {
+		.nav-wrapper {
+			flex-wrap: wrap;
+			gap: 16px;
+		}
 		.nav-links {
-			display: none;
+			order: 3;
+			width: 100%;
+			justify-content: center;
+			flex-wrap: wrap;
+			gap: 12px 24px;
 		}
 	}
 
@@ -300,5 +312,7 @@
 			font-size: 12px;
 			white-space: nowrap;
 		}
+		.nav-links { gap: 12px 16px; }
+		.nav-links a { font-size: 12px; }
 	}
 </style>

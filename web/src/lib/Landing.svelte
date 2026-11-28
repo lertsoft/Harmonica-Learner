@@ -351,8 +351,8 @@
 			<div class="cta-emoji-party">🎈 🎶 ✨ 🎵</div>
 			<h2>Ready to play your first song?</h2>
 			<p>
-				Start with a built-in beginner song. Try up to five Music
-				Library imports; a one-time purchase is required to continue
+				Start with a built-in beginner song. Your first five song
+				imports are free; a one-time purchase is required to continue
 				after the fifth. No subscription.
 			</p>
 			{#if APP_URL}
@@ -376,7 +376,7 @@
 	</section>
 
 	<!-- Cheerful Footer -->
-	<SiteFooter isFaq={false} />
+	<SiteFooter />
 </div>
 
 <style>

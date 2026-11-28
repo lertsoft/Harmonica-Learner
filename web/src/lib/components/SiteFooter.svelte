@@ -2,24 +2,26 @@
 	import { resolve } from "$app/paths";
 
 	interface Props {
-		isFaq?: boolean;
+		isInnerPage?: boolean;
 	}
 
-	let { isFaq = false }: Props = $props();
+	let { isInnerPage = false }: Props = $props();
 </script>
 
 <footer class="bubbly-footer">
 	<div class="footer-inner">
 		<div class="footer-nav-links">
-			{#if isFaq}
+			{#if isInnerPage}
 				<a href={resolve("/")}>← Back to Harmonica</a>
 				<a href={`${resolve("/")}#how`}>How practice works</a>
 				<a href={`${resolve("/")}#songs`}>Explore built-in songs</a>
 			{:else}
-				<a href={resolve("/faq")}>Questions & answers (FAQ)</a>
 				<a href="#how">How practice works</a>
 				<a href="#songs">Built-in songs</a>
 			{/if}
+			<a href={resolve("/faq")}>Questions & answers (FAQ)</a>
+			<a href={resolve("/support")}>Support</a>
+			<a href={resolve("/privacy")}>Privacy Policy</a>
 		</div>
 		<span class="footer-specs">
 			Requires 10-hole Key of C diatonic harmonica • iPhone & iPad • iOS

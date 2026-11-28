@@ -11,6 +11,7 @@ const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => new URL(m[
 assert(urls.length > 0, 'Sitemap must contain pages');
 assert.equal(new Set(urls.map(String)).size, urls.length, 'Duplicate sitemap URL');
 const origin = urls[0].origin;
+assert.deepEqual(urls.map((url) => url.pathname).sort(), ['/', '/faq', '/privacy', '/support'], 'Public page inventory is incomplete');
 const pages = new Map();
 const pageFile = (path) => path === '/' ? 'index.html' : `${path.slice(1)}.html`;
 for (const url of urls) {
@@ -59,12 +60,25 @@ for (const [path, html] of pages) {
  }
  const schemas = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
  const faq = schemas.find((s) => s['@type'] === 'FAQPage');
- assert(faq && faq.mainEntity.length > 0, `${path}: missing FAQ schema`);
- for (const question of faq.mainEntity) {
+ if (path === '/' || path === '/faq') assert(faq && faq.mainEntity.length > 0, `${path}: missing FAQ schema`);
+ for (const question of faq?.mainEntity || []) {
   assert(html.includes(question.name), `${path}: FAQ question is not on page`);
   assert(html.includes(question.acceptedAnswer.text), `${path}: FAQ answer is not on page`);
  }
  if (path !== '/') assert(schemas.some((s) => s['@type'] === 'BreadcrumbList'), `${path}: missing breadcrumbs`);
+ const navigation = html.match(/<nav\b[^>]*aria-label="Main navigation"[\s\S]*?<\/nav>/)?.[0];
+ const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0];
+ const linksTo = (markup, destination) => [...(markup || '').matchAll(/<a\b[^>]*>/g)]
+  .some((match) => new URL(tagAttributes(match[0]).href, new URL(path, origin)).pathname === destination);
+ for (const destination of ['/support', '/privacy']) {
+  assert(linksTo(navigation, destination), `${path}: missing navigation link to ${destination}`);
+  assert(linksTo(footer, destination), `${path}: missing footer link to ${destination}`);
+ }
+ if (path === '/privacy' || path === '/support') {
+  assert(html.includes('href="mailto:support@getharmonica.app?subject='), `${path}: missing public support email`);
+  assert(html.includes('support@getharmonica.app</a>'), `${path}: support address must be readable without a mail app`);
+  assert(html.includes('aria-current="page"'), `${path}: missing current-page indicator`);
+ }
  assert(gzipSync(html).length < 40_000, `${path}: compressed HTML exceeds 40KB budget`);
 }
 for (const path of pages.keys()) assert(references.has(path), `Orphan page: ${path}`);
