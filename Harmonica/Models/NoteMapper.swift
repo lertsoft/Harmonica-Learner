@@ -20,7 +20,7 @@ nonisolated struct NoteMapper {
         guard frequency.isFinite, frequency >= 1, frequency <= 100_000 else { return nil }
         let midi = Int(round(12 * log2(frequency / 440.0) + 69))
         let name = noteNames[midi.mod(12)]
-        let octave = midi / 12 - 1
+        let octave = Int(floor(Double(midi) / 12.0)) - 1
         let reference = Self.frequency(forMidi: midi)
         let cents = 1200 * log2(frequency / reference)
         return NotePitch(noteName: name, octave: octave, centsOffset: cents)
@@ -33,10 +33,11 @@ nonisolated struct NoteMapper {
 
     static func midiNumber(for noteName: String) -> Int? {
         let trimmed = noteName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard let octaveCharacter = trimmed.last,
-              let octave = Int(String(octaveCharacter)) else { return nil }
-        let pitchClass = String(trimmed.dropLast())
-        guard let pitchIndex = noteNames.firstIndex(of: pitchClass) else { return nil }
+        guard let splitIndex = trimmed.firstIndex(where: { $0.isNumber || $0 == "-" }) else { return nil }
+        let pitchClass = String(trimmed[..<splitIndex])
+        let octaveString = String(trimmed[splitIndex...])
+        guard let pitchIndex = noteNames.firstIndex(of: pitchClass),
+              let octave = Int(octaveString), (-4...12).contains(octave) else { return nil }
         return (octave + 1) * 12 + pitchIndex
     }
 

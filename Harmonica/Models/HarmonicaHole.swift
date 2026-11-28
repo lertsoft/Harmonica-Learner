@@ -22,7 +22,7 @@ nonisolated struct HarmonicaHole: Codable, Hashable, Identifiable {
         guard trimmed.count >= 2 else { return nil }
         let numberPart = trimmed.dropLast()
         let actionPart = trimmed.suffix(1)
-        guard let index = Int(numberPart) else { return nil }
+        guard let index = Int(numberPart), (1...10).contains(index) else { return nil }
         switch actionPart.uppercased() {
         case "B":
             return HarmonicaHole(index: index, airflow: .blow)

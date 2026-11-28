@@ -25,6 +25,10 @@ final class HarmonicaHoleTests: XCTestCase {
         XCTAssertNil(HarmonicaHole.fromCode("7"))
         XCTAssertNil(HarmonicaHole.fromCode("BD"))
         XCTAssertNil(HarmonicaHole.fromCode("3X"))
+        XCTAssertNil(HarmonicaHole.fromCode("0B"))
+        XCTAssertNil(HarmonicaHole.fromCode("-3D"))
+        XCTAssertNil(HarmonicaHole.fromCode("11B"))
+        XCTAssertNil(HarmonicaHole.fromCode("99D"))
     }
 
     func testDisplayNameAndID() {

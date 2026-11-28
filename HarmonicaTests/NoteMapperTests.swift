@@ -46,4 +46,24 @@ final class NoteMapperTests: XCTestCase {
         XCTAssertEqual(mapped?.octave, 4)
         XCTAssertLessThan(mapped?.centsOffset ?? 0, 0)
     }
+
+    func testNegativeAndTwoDigitOctavesRoundTrip() {
+        let cMinusOne = NoteMapper.frequency(forMidi: 0)
+        let mappedLow = NoteMapper.pitch(for: cMinusOne)
+        XCTAssertEqual(mappedLow?.fullName, "C-1")
+        XCTAssertEqual(NoteMapper.midiNumber(for: "C-1"), 0)
+
+        let cTen = NoteMapper.frequency(forMidi: 132)
+        let mappedHigh = NoteMapper.pitch(for: cTen)
+        XCTAssertEqual(mappedHigh?.fullName, "C10")
+        XCTAssertEqual(NoteMapper.midiNumber(for: "C10"), 132)
+        XCTAssertNil(NoteMapper.midiNumber(for: "A-"))
+    }
+
+    func testRejectsOctavesOutsidePitchMappingRange() {
+        XCTAssertNil(NoteMapper.midiNumber(for: "C\(Int.max)"))
+        XCTAssertNil(NoteMapper.midiNumber(for: "A\(Int.min)"))
+        XCTAssertNil(NoteMapper.frequency(for: "C13"))
+        XCTAssertEqual(NoteMapper.pitch(for: 1).flatMap { NoteMapper.midiNumber(for: $0.fullName) }, -36)
+    }
 }
