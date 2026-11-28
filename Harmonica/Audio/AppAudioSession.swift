@@ -13,13 +13,24 @@ enum AppAudioSession {
             configurationQueue.async {
                 do {
                     let session = AVAudioSession.sharedInstance()
+                    let playbackOptions: AVAudioSession.CategoryOptions = [
+                        .defaultToSpeaker,
+                        .allowBluetoothA2DP
+                    ]
+                    let inputOptions = playbackOptions.union(.allowBluetoothHFP)
+                    let hasInputConfiguration = session.category == .playAndRecord
+                        && session.mode == .measurement
+                        && session.categoryOptions == inputOptions
+                    // Playback must preserve a session already configured for live input.
+                    let expectedOptions = configureInput || hasInputConfiguration ? inputOptions : playbackOptions
+
                     if session.category != .playAndRecord
                         || session.mode != .measurement
-                        || !session.categoryOptions.contains(.defaultToSpeaker) {
+                        || session.categoryOptions != expectedOptions {
                         try session.setCategory(
                             .playAndRecord,
                             mode: .measurement,
-                            options: [.defaultToSpeaker]
+                            options: expectedOptions
                         )
                     }
 
@@ -35,6 +46,16 @@ enum AppAudioSession {
                 } catch {
                     continuation.resume(throwing: error)
                 }
+            }
+        }
+    }
+
+    static func deactivate() async {
+        await withCheckedContinuation { continuation in
+            configurationQueue.async {
+                let session = AVAudioSession.sharedInstance()
+                _ = try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                continuation.resume()
             }
         }
     }

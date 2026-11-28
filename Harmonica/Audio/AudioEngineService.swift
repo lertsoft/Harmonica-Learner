@@ -42,16 +42,28 @@ final class AudioEngineService: NSObject, ObservableObject {
     @Published private(set) var isRecordingSong: Bool = false
     @Published private(set) var isPlayingFreestyleAudio: Bool = false
 
-    private lazy var engine = AudioEngine()
+    var onAudioInterruption: (@MainActor () -> Void)?
+
+    private lazy var engine: AudioEngine = {
+        let engine = AudioEngine()
+        NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange, object: engine.avEngine)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleEngineConfigurationChange() }
+            .store(in: &cancellables)
+        return engine
+    }()
     private var tracker: PitchTap?
     private let updateInterval: TimeInterval = 0.05
     private var lastUpdateTime: TimeInterval = 0
     private var graphConfigured = false
     private var isStarting = false
+    private var inputRequestID = UUID()
+    private var sourcePlaybackRequestID = UUID()
 
     private var freestyleRecorder: AVAudioRecorder?
     private var songRecorder: AVAudioRecorder?
     private var freestylePlayer: AVAudioPlayer?
+    private var cancellables = Set<AnyCancellable>()
 
     private(set) var lastFreestyleRecordingDuration: TimeInterval = 0
     private(set) var lastSongRecordingDuration: TimeInterval = 0
@@ -61,7 +73,10 @@ final class AudioEngineService: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        registerAudioLifecycleObservers()
     }
+
+    nonisolated deinit {}
 
     func requestPermission(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         let handlePermission: @Sendable (Bool) -> Void = { granted in
@@ -69,12 +84,7 @@ final class AudioEngineService: NSObject, ObservableObject {
                 completion(granted)
             }
         }
-
-        if #available(iOS 17.0, *) {
-            AVAudioApplication.requestRecordPermission(completionHandler: handlePermission)
-        } else {
-            AVAudioSession.sharedInstance().requestRecordPermission(handlePermission)
-        }
+        AVAudioApplication.requestRecordPermission(completionHandler: handlePermission)
     }
 
     @MainActor
@@ -82,9 +92,11 @@ final class AudioEngineService: NSObject, ObservableObject {
         guard !isRunning, !isStarting else { return }
         isStarting = true
         defer { isStarting = false }
+        let requestID = inputRequestID
 
         try await configureAudioSession()
-        guard !isRunning else { return }
+        guard inputRequestID == requestID else { throw CancellationError() }
+        try Task.checkCancellation()
         if !graphConfigured {
             let outputFormat = engine.avEngine.outputNode.inputFormat(forBus: 0)
             engine.outputAudioFormat = outputFormat
@@ -95,7 +107,9 @@ final class AudioEngineService: NSObject, ObservableObject {
             // PitchTap derives its sample rate from AudioKit's default settings.
             // Retain the input mixer's default format so its resampling agrees
             // with the tracker, including iOS 17's 44.1 kHz default.
+            // Mute the mixer so live microphone audio is never monitored through the speaker.
             let mixer = Mixer(input)
+            mixer.volume = 0
             mixer.outputFormat = outputFormat
             engine.output = mixer
 
@@ -123,15 +137,24 @@ final class AudioEngineService: NSObject, ObservableObject {
     }
 
     func stop() {
-        guard isRunning else { return }
+        inputRequestID = UUID()
+        guard isRunning else {
+            pitchSample = .silence
+            return
+        }
         tracker?.stop()
+        engine.stop()
         isRunning = false
+        pitchSample = .silence
     }
 
     @MainActor
     func startFreestyleRecording(to url: URL) async throws {
         guard !isRecordingFreestyle else { return }
-        try await configureAudioSession()
+        let requestID = inputRequestID
+        try await AppAudioSession.activate(configureInput: !isRunning)
+        guard inputRequestID == requestID else { throw CancellationError() }
+        try Task.checkCancellation()
         guard !isRecordingFreestyle else { return }
         stopFreestyleAudio()
 
@@ -161,10 +184,9 @@ final class AudioEngineService: NSObject, ObservableObject {
         lastFreestyleRecordingDuration = 0
     }
 
-    func stopFreestyleRecording() throws {
+    func stopFreestyleRecording() {
         guard let recorder = freestyleRecorder else { return }
-        lastFreestyleRecordingDuration = recorder.currentTime
-        recorder.stop()
+        lastFreestyleRecordingDuration = finishRecording(recorder)
         freestyleRecorder = nil
         isRecordingFreestyle = false
     }
@@ -172,11 +194,11 @@ final class AudioEngineService: NSObject, ObservableObject {
     @MainActor
     func startSongRecording(to url: URL) async throws {
         guard !isRecordingSong else { return }
-        // Release the live input graph so it cannot monitor microphone audio
-        // through the speaker while the song recorder is capturing it.
+        // Release the live input graph while the song recorder captures microphone audio.
         stop()
-        engine.stop()
+        let requestID = inputRequestID
         try await configureAudioSession()
+        guard inputRequestID == requestID else { throw CancellationError() }
         try Task.checkCancellation()
         guard !isRecordingSong else { return }
         stopFreestyleAudio()
@@ -205,10 +227,22 @@ final class AudioEngineService: NSObject, ObservableObject {
 
     func stopSongRecording() {
         guard let recorder = songRecorder else { return }
-        lastSongRecordingDuration = recorder.currentTime
-        recorder.stop()
+        lastSongRecordingDuration = finishRecording(recorder)
         songRecorder = nil
         isRecordingSong = false
+    }
+
+    private func finishRecording(_ recorder: AVAudioRecorder) -> TimeInterval {
+        let liveDuration = recorder.isRecording ? recorder.currentTime : 0
+        let url = recorder.url
+        recorder.stop()
+        return Self.finalizedRecordingDuration(at: url) ?? liveDuration
+    }
+
+    static func finalizedRecordingDuration(at url: URL) -> TimeInterval? {
+        guard let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate > 0, file.length > 0 else { return nil }
+        return Double(file.length) / file.processingFormat.sampleRate
     }
 
     @MainActor
@@ -217,8 +251,12 @@ final class AudioEngineService: NSObject, ObservableObject {
             throw AudioEngineServiceError.freestyleAudioFileMissing
         }
 
+        stop()
         stopFreestyleAudio()
+        let requestID = sourcePlaybackRequestID
         try await AppAudioSession.activate()
+        guard sourcePlaybackRequestID == requestID else { return }
+        try Task.checkCancellation()
 
         let player = try AVAudioPlayer(contentsOf: url)
         player.delegate = self
@@ -239,9 +277,62 @@ final class AudioEngineService: NSObject, ObservableObject {
     }
 
     func stopFreestyleAudio() {
+        sourcePlaybackRequestID = UUID()
         freestylePlayer?.stop()
         freestylePlayer = nil
         isPlayingFreestyleAudio = false
+    }
+
+    private func registerAudioLifecycleObservers() {
+        let center = NotificationCenter.default
+
+        center.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                self?.handleSessionInterruption(rawType: rawType)
+            }
+            .store(in: &cancellables)
+
+        center.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                self?.handleRouteChange(rawReason: rawReason)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleSessionInterruption(rawType: UInt?) {
+        guard let rawType,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType),
+              type == .began else { return }
+
+        // Finalize microphone recordings before resetting either audio graph.
+        onAudioInterruption?()
+        stop()
+        stopFreestyleAudio()
+    }
+
+    private func handleRouteChange(rawReason: UInt?) {
+        guard let rawReason,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override:
+            graphConfigured = false
+            if isRunning {
+                stop()
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleEngineConfigurationChange() {
+        graphConfigured = false
+        if isRunning {
+            stop()
+        }
     }
 
     private func configureAudioSession() async throws {
@@ -260,9 +351,9 @@ final class AudioEngineService: NSObject, ObservableObject {
 }
 
 extension AudioEngineService: AVAudioPlayerDelegate {
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.freestylePlayer === player else { return }
             self.freestylePlayer = nil
             self.isPlayingFreestyleAudio = false
         }
