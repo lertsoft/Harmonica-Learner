@@ -1,11 +1,27 @@
 import Foundation
 
+nonisolated struct RecoverableSongTake: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let createdAt: Date
+    let audioFileName: String
+    var duration: TimeInterval = 0
+    let key: String
+    let layoutRawValue: String
+    var failureMessage = "This recording was interrupted. You can recover the audio."
+    let isFreestyle: Bool
+    var capturedNotes: [HarmonicaNoteEvent] = []
+    var arrangement: HarmonicaArrangementSummary?
+}
+
 enum RecordingSource: String, Codable, Hashable {
     case freestyle
     case importedSong
     case musicLibrary
     case recordedSong
     case linkedSong
+
+    var countsTowardImportAllowance: Bool { self != .freestyle }
 }
 
 struct FreestyleRecording: Codable, Identifiable, Hashable {
@@ -59,12 +75,16 @@ struct FreestyleRecording: Codable, Identifiable, Hashable {
         )
     }
 
-    static func makeTitle(for date: Date, id: UUID) -> String {
+    private static let titleDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "MMM d, yyyy HH:mm:ss"
+        return formatter
+    }()
+
+    static func makeTitle(for date: Date, id: UUID) -> String {
         let suffix = id.uuidString.prefix(4)
-        return "Freestyle • \(formatter.string(from: date)) • \(suffix)"
+        return "Freestyle • \(titleDateFormatter.string(from: date)) • \(suffix)"
     }
 
     private enum CodingKeys: String, CodingKey {
