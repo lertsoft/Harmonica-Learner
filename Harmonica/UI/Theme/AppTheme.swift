@@ -17,10 +17,6 @@ struct AppColors {
     static let brassSecondary = Color(red: 0.44, green: 0.48, blue: 0.54)
     static let cyanAccent = Color(red: 0.43, green: 0.76, blue: 0.92)
 
-    static let glassBackground = Color.white.opacity(0.05)
-    static let glassBorder = Color.white.opacity(0.14)
-    static let glassHighlight = Color.white.opacity(0.2)
-
     static let textPrimary = Color.white
     static let textSecondary = Color.white.opacity(0.72)
     static let textTertiary = Color.white.opacity(0.5)
@@ -36,19 +32,19 @@ struct AppGradients {
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
-    
+
     static let hit = LinearGradient(
         colors: [AppColors.hitGradientStart, AppColors.hitGradientEnd],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
-    
+
     static let miss = LinearGradient(
         colors: [AppColors.missGradientStart, AppColors.missGradientEnd],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
-    
+
     static let idle = LinearGradient(
         colors: [AppColors.idleGradientStart, AppColors.idleGradientEnd],
         startPoint: .topLeading,
@@ -65,17 +61,6 @@ struct AppGradients {
         colors: [Color.white.opacity(0.18), Color.white.opacity(0.0)],
         startPoint: .topLeading,
         endPoint: .center
-    )
-
-    static let ambientGlow = RadialGradient(
-        colors: [
-            AppColors.primaryGradientStart.opacity(0.2),
-            AppColors.cyanAccent.opacity(0.12),
-            Color.clear
-        ],
-        center: .center,
-        startRadius: 40,
-        endRadius: 330
     )
 
     static let backgroundFallback = RadialGradient(
@@ -104,8 +89,6 @@ struct AppMetrics {
     static let compactCardRadius: CGFloat = 16
     static let controlRadius: CGFloat = 14
     static let controlHeight: CGFloat = 44
-    static let pagePadding: CGFloat = 16
-    static let compactPagePadding: CGFloat = 10
 }
 
 struct BackgroundGradientView: View {
@@ -187,13 +170,5 @@ struct LiquidGlassModifier: ViewModifier {
 extension View {
     func liquidGlass(cornerRadius: CGFloat = 24, intensity: Double = 0.08) -> some View {
         modifier(LiquidGlassModifier(cornerRadius: cornerRadius, intensity: intensity))
-    }
-
-    func innerGlow(radius: CGFloat = 14) -> some View {
-        overlay(
-            RoundedRectangle(cornerRadius: radius)
-                .stroke(Color.white.opacity(0.2), lineWidth: 0.8)
-                .blur(radius: 0.3)
-        )
     }
 }
