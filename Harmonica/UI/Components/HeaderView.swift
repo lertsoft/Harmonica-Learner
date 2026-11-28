@@ -1,9 +1,16 @@
 import SwiftUI
 
 struct HeaderView: View {
+    private enum PendingLibraryAction {
+        case addSong
+        case rename(HarmonicaSong)
+        case delete(HarmonicaSong)
+    }
+
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isLibraryPresented = false
     @State private var librarySearchText = ""
+    @State private var pendingLibraryAction: PendingLibraryAction?
     let selectedSong: HarmonicaSong?
     let songs: [HarmonicaSong]
     let isFreestyleMode: Bool
@@ -31,9 +38,22 @@ struct HeaderView: View {
         .padding(usesCompactLayout || usesDenseLayout ? 8 : 14)
         .liquidGlass(cornerRadius: AppMetrics.cardRadius, intensity: 0.03)
         .accessibilityIdentifier("practice-header")
-        .sheet(isPresented: $isLibraryPresented) {
+        .sheet(isPresented: $isLibraryPresented, onDismiss: performPendingLibraryAction) {
             librarySheet
                 .dynamicTypeSize(preferredTextSize)
+        }
+    }
+
+    private func performPendingLibraryAction() {
+        guard let action = pendingLibraryAction else { return }
+        pendingLibraryAction = nil
+        switch action {
+        case .addSong:
+            onAddSong()
+        case .rename(let song):
+            onRenameSong(song)
+        case .delete(let song):
+            onDeleteSong(song)
         }
     }
 
@@ -213,8 +233,8 @@ struct HeaderView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
+                        pendingLibraryAction = .addSong
                         isLibraryPresented = false
-                        DispatchQueue.main.async(execute: onAddSong)
                     } label: {
                         Label("Add Song", systemImage: "plus")
                     }
@@ -249,14 +269,14 @@ struct HeaderView: View {
                     .contextMenu {
                         if song.id.hasPrefix("recording:") {
                             Button {
+                                pendingLibraryAction = .rename(song)
                                 isLibraryPresented = false
-                                DispatchQueue.main.async { onRenameSong(song) }
                             } label: {
                                 Label("Rename", systemImage: "pencil")
                             }
                             Button(role: .destructive) {
+                                pendingLibraryAction = .delete(song)
                                 isLibraryPresented = false
-                                DispatchQueue.main.async { onDeleteSong(song) }
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -265,14 +285,14 @@ struct HeaderView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if song.id.hasPrefix("recording:") {
                             Button(role: .destructive) {
+                                pendingLibraryAction = .delete(song)
                                 isLibraryPresented = false
-                                DispatchQueue.main.async { onDeleteSong(song) }
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
                             Button {
+                                pendingLibraryAction = .rename(song)
                                 isLibraryPresented = false
-                                DispatchQueue.main.async { onRenameSong(song) }
                             } label: {
                                 Label("Rename", systemImage: "pencil")
                             }

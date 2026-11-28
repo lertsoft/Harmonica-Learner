@@ -7,6 +7,7 @@ struct ProgressTrackView: View {
     let currentNoteIndex: Int
     let matchState: NoteMatchState
     let layout: HarmonicaLayout
+    var isComplete: Bool = false
     var arrangementExplanation: String? = nil
     @State private var showsArrangementDetails = false
 
@@ -51,9 +52,9 @@ struct ProgressTrackView: View {
                         let note = song?.notes[index]
                         NoteChipView(
                             note: note?.note ?? "",
-                            hole: note.flatMap { layout.hole(for: $0.note) },
+                            hole: note.flatMap { layout.resolvedHole(for: $0) },
                             state: chipState(for: index),
-                            isActive: index == currentNoteIndex,
+                            isActive: index == currentNoteIndex && !isComplete,
                             position: index + 1,
                             total: song?.notes.count ?? 0
                         )
@@ -69,9 +70,9 @@ struct ProgressTrackView: View {
                             let note = song?.notes[index]
                             NoteChipView(
                                 note: note?.note ?? "",
-                                hole: note.flatMap { layout.hole(for: $0.note) },
+                                hole: note.flatMap { layout.resolvedHole(for: $0) },
                                 state: chipState(for: index),
-                                isActive: index == currentNoteIndex,
+                                isActive: index == currentNoteIndex && !isComplete,
                                 position: index + 1,
                                 total: song?.notes.count ?? 0
                             )
@@ -166,12 +167,16 @@ struct ProgressTrackView: View {
                     .fill(AppGradients.primary)
                     .frame(width: progressWidth(in: geometry.size.width))
                     .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: currentNoteIndex)
+                    .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: isComplete)
             }
         }
         .frame(height: 5)
     }
 
     private func chipState(for index: Int) -> NoteChipState {
+        if isComplete && index <= currentNoteIndex {
+            return .completed
+        }
         if index < currentNoteIndex {
             return .completed
         } else if index == currentNoteIndex {
@@ -183,7 +188,8 @@ struct ProgressTrackView: View {
 
     private func progressWidth(in totalWidth: CGFloat) -> CGFloat {
         guard let song, !song.notes.isEmpty else { return 0 }
-        let progress = CGFloat(currentNoteIndex + 1) / CGFloat(song.notes.count)
+        let completedCount = isComplete ? song.notes.count : currentNoteIndex
+        let progress = CGFloat(completedCount) / CGFloat(song.notes.count)
         return totalWidth * min(1, max(0, progress))
     }
 
@@ -247,7 +253,8 @@ struct NoteChipView: View {
     private var backgroundColor: Color {
         switch state {
         case .completed: return AppColors.hitGradientStart.opacity(0.18)
-        case .current, .active: return AppColors.primaryGradientStart.opacity(0.2)
+        case .active: return AppColors.hitGradientStart.opacity(0.28)
+        case .current: return AppColors.primaryGradientStart.opacity(0.2)
         case .upcoming: return Color.white.opacity(0.05)
         }
     }
@@ -255,15 +262,16 @@ struct NoteChipView: View {
     private var borderColor: Color {
         switch state {
         case .completed: return AppColors.hitGradientStart.opacity(0.45)
-        case .current, .active: return AppColors.primaryGradientStart.opacity(0.7)
+        case .active: return AppColors.hitGradientStart
+        case .current: return AppColors.primaryGradientStart.opacity(0.7)
         case .upcoming: return Color.white.opacity(0.1)
         }
     }
 
     private var textColor: Color {
         switch state {
-        case .completed: return AppColors.hitGradientStart
-        case .current, .active: return AppColors.textPrimary
+        case .completed, .active: return AppColors.hitGradientStart
+        case .current: return AppColors.textPrimary
         case .upcoming: return AppColors.textTertiary
         }
     }
@@ -278,7 +286,8 @@ struct NoteChipView: View {
         let status: String
         switch state {
         case .completed: status = "completed"
-        case .current, .active: status = "current"
+        case .active: status = "current, in tune"
+        case .current: status = "current"
         case .upcoming: status = "upcoming"
         }
         return "Note \(position) of \(total), \(note), \(instruction), \(status)"

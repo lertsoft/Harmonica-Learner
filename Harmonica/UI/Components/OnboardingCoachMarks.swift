@@ -340,7 +340,7 @@ struct OnboardingCoachOverlay: View {
                     VStack(spacing: isCompact ? 2 : 3) {
                         Text("− 1")
                             .font(CoachTypography.example)
-                            .foregroundStyle(AppColors.hitGradientStart)
+                            .foregroundStyle(Color.orange)
                         Text("🌬️ DRAW")
                             .font(CoachTypography.featureTitle)
                             .foregroundStyle(.white)
@@ -352,8 +352,8 @@ struct OnboardingCoachOverlay: View {
                     .frame(maxWidth: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 12)
-                            .fill(AppColors.hitGradientStart.opacity(0.15))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppColors.hitGradientStart.opacity(0.4), lineWidth: 1))
+                            .fill(Color.orange.opacity(0.15))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.4), lineWidth: 1))
                     )
                 }
 
@@ -523,12 +523,10 @@ struct OnboardingCoachOverlay: View {
 
     private func calloutHeight(for guide: Guide, in size: CGSize) -> CGFloat {
         let isLandscape = size.width > size.height
-        let topMargin: CGFloat = dynamicTypeSize.isAccessibilitySize ? 72 : 64
+        let topMargin: CGFloat = 64
         let bottomMargin: CGFloat = 22
         let maximumHeight = max(180, size.height - topMargin - bottomMargin)
-        let baseHeight = isLandscape ? min(guide.height, 300) : guide.height
-        let scale: CGFloat = dynamicTypeSize.isAccessibilitySize ? (isLandscape ? 1.0 : 1.15) : 1.0
-        let desiredHeight = baseHeight * scale
+        let desiredHeight = isLandscape ? min(guide.height, 300) : guide.height
         return min(desiredHeight, maximumHeight)
     }
 
@@ -539,7 +537,7 @@ struct OnboardingCoachOverlay: View {
         height: CGFloat
     ) -> CalloutLayout {
         let horizontalMargin: CGFloat = 19
-        let topMargin: CGFloat = dynamicTypeSize.isAccessibilitySize ? 72 : 64
+        let topMargin: CGFloat = 64
         let bottomMargin: CGFloat = 22
         let gap: CGFloat = 14
         let viewport = CGRect(

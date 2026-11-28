@@ -9,6 +9,7 @@ struct TargetNoteView: View {
     var hasUnrecoveredAudio: Bool = false
     let detectedPitch: NotePitch?
     let matchState: NoteMatchState
+    var acceptedNoteCount: Int = 0
     let isAudioRunning: Bool
     let isReferenceNotePlaying: Bool
     let canProgress: Bool
@@ -97,11 +98,15 @@ struct TargetNoteView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("target-note-card")
         .overlay(RoundedRectangle(cornerRadius: AppMetrics.cardRadius).strokeBorder(matchState == .hit ? AppColors.hitGradientStart.opacity(0.8) : Color.clear, lineWidth: 2))
-        .onChange(of: matchState) { oldValue, newValue in
-            guard newValue == .hit, oldValue != .hit else { return }
-            withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.45)) { successScale = reduceMotion ? 1 : 1.08 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7)) { successScale = 1 }
+        .task(id: acceptedNoteCount) {
+            guard acceptedNoteCount > 0 else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.45)) {
+                successScale = reduceMotion ? 1 : 1.08
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7)) {
+                successScale = 1
             }
         }
     }
@@ -163,6 +168,10 @@ struct TargetNoteView: View {
         .accessibilityLabel(label)
     }
 
+    private var canPreviewTargetNote: Bool {
+        targetNote != nil && !isComplete
+    }
+
     private var referenceButton: some View {
         Button(action: onToggleReferenceNote) {
             Image(systemName: isReferenceNotePlaying ? "stop.fill" : "speaker.wave.2.fill")
@@ -172,6 +181,8 @@ struct TargetNoteView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(AppColors.textPrimary)
+        .disabled(!canPreviewTargetNote && !isReferenceNotePlaying)
+        .opacity(canPreviewTargetNote || isReferenceNotePlaying ? 1 : 0.35)
         .accessibilityLabel(isReferenceNotePlaying ? "Stop reference note" : "Hear target note")
     }
 
@@ -180,12 +191,21 @@ struct TargetNoteView: View {
         return "\(hole.airflow == .blow ? "+" : "−")\(hole.index)  \(hole.airflow == .blow ? "Blow" : "Draw")"
     }
 
+    private var isMatchedNoteClass: Bool {
+        guard let detectedPitch, let targetNote else { return false }
+        return detectedPitch.fullName == targetNote
+    }
+
     private var statusTitle: String {
         if isComplete { return "Practice complete" }
         guard isAudioRunning else { return "Microphone off" }
         switch matchState {
         case .hit: return "In tune"
-        case .miss: return detectedPitch?.centsOffset ?? 0 > 0 ? "A little sharp" : "A little flat"
+        case .miss:
+            if isMatchedNoteClass {
+                return detectedPitch?.centsOffset ?? 0 > 0 ? "A little sharp" : "A little flat"
+            }
+            return "Wrong note"
         case .idle: return "Listening…"
         }
     }
@@ -194,16 +214,30 @@ struct TargetNoteView: View {
         if isComplete { return "Restart to practice it again and tighten your accuracy." }
         guard isAudioRunning else { return nil }
         guard let detectedPitch else { return "Play one clear hole and hold it steady." }
-        let cents = Int(abs(detectedPitch.centsOffset).rounded())
-        return matchState == .hit ? "Hold for a moment to advance." : "Heard \(detectedPitch.fullName) • \(cents)¢ off target"
+        if matchState == .hit { return "Hold for a moment to advance." }
+        if isMatchedNoteClass {
+            let cents = Int(abs(detectedPitch.centsOffset).rounded())
+            return "Heard \(detectedPitch.fullName) • \(cents)¢ off target"
+        }
+        if let targetNote {
+            return "Heard \(detectedPitch.fullName) · Aim for \(targetNote)"
+        }
+        return "Heard \(detectedPitch.fullName)"
     }
 
     private var compactStatusLine: String {
         if isComplete { return "Practice complete" }
         guard isAudioRunning else { return "Microphone off" }
         guard let detectedPitch else { return "Listening • Play one clear hole" }
-        let cents = Int(abs(detectedPitch.centsOffset).rounded())
-        return matchState == .hit ? "In tune • Hold to advance" : "\(detectedPitch.fullName) • \(cents)¢ off target"
+        if matchState == .hit { return "In tune • Hold to advance" }
+        if isMatchedNoteClass {
+            let cents = Int(abs(detectedPitch.centsOffset).rounded())
+            return "\(detectedPitch.fullName) • \(cents)¢ off target"
+        }
+        if let targetNote {
+            return "Heard \(detectedPitch.fullName) · Aim for \(targetNote)"
+        }
+        return detectedPitch.fullName
     }
 
     private var statusColor: Color {

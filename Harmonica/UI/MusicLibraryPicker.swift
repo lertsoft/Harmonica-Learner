@@ -38,7 +38,6 @@ struct MusicLibraryPicker: UIViewControllerRepresentable {
         }
 
         func mediaPicker(_ mediaPicker: MPMediaPickerController, didPickMediaItems mediaItemCollection: MPMediaItemCollection) {
-            mediaPicker.dismiss(animated: true)
             guard let item = mediaItemCollection.items.first,
                   !item.hasProtectedAsset, !item.isCloudItem,
                   let assetURL = item.assetURL else {
@@ -49,7 +48,6 @@ struct MusicLibraryPicker: UIViewControllerRepresentable {
         }
 
         func mediaPickerDidCancel(_ mediaPicker: MPMediaPickerController) {
-            mediaPicker.dismiss(animated: true)
             onCancel()
         }
     }

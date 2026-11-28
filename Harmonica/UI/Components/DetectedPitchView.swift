@@ -76,16 +76,15 @@ struct DetectedPitchView: View {
                 Rectangle()
                     .fill(Color.white.opacity(0.45))
                     .frame(width: 1, height: 14)
-                    .position(x: width / 2, y: 5)
+                    .position(x: width / 2, y: 7)
 
                 Circle()
                     .fill(centsColor)
                     .frame(width: 14, height: 14)
-                    .offset(x: indicatorOffset(width: width), y: -2)
-                    .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: animatedCents)
+                    .offset(x: indicatorOffset(width: width))
             }
         }
-        .frame(height: 10)
+        .frame(height: 14)
     }
 
     private func indicatorOffset(width: CGFloat) -> CGFloat {
