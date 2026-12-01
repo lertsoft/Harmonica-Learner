@@ -28,7 +28,7 @@ nonisolated private final class AnalysisCancellationToken: @unchecked Sendable {
 
 final class PracticeViewModel: ObservableObject {
     @Published var songs: [HarmonicaSong] = []
-    @Published var selectedSong: HarmonicaSong?
+    @Published private(set) var selectedSong: HarmonicaSong?
     @Published var attemptCount: Int = 0
     @Published var currentNoteIndex: Int = 0
     @Published private var liveState = PracticeLiveState()
@@ -99,7 +99,6 @@ final class PracticeViewModel: ObservableObject {
     private var importCancellationToken: AnalysisCancellationToken?
     private var linkImportTask: Task<Void, Never>?
     private var libraryExporter: AVAssetExportSession?
-    private var suppressLayoutSyncForNextSelection = false
 
     var matchState: NoteMatchState {
         get { liveState.matchState }
@@ -116,7 +115,7 @@ final class PracticeViewModel: ObservableObject {
     }
 
     var recoverableSongTake: RecoverableSongTake? {
-        guard !isImportingSong, !isRecordingSong, !isFreestyleRecording else { return nil }
+        guard !isImportingSong, activeSongTake == nil, activeFreestyleTake == nil else { return nil }
         return recoverableSongTakes.first
     }
 
@@ -136,9 +135,9 @@ final class PracticeViewModel: ObservableObject {
         freestyleRecordings = recordingStore.loadAll()
         recoverableSongTakes = recordingStore.loadPendingTakes()
         successfulSongImports = libraryImportAllowance.count(
-            existingLibrarySongs: freestyleRecordings.filter { $0.source.countsTowardImportAllowance }.count
+            persistedImports: (try? recordingStore.successfulImportCount()) ?? 0
         )
-        rebuildMergedSongs(keepCurrentSelection: false)
+        rebuildMergedSongs()
 
         if shouldBindAudioService {
             bindAudioService()
@@ -154,8 +153,7 @@ final class PracticeViewModel: ObservableObject {
     }
 
     var currentTargetNote: String? {
-        guard currentNoteIndex < currentSongNotes.count else { return nil }
-        return currentSongNotes[currentNoteIndex].note
+        currentTargetEvent?.note
     }
 
     var currentTargetHole: HarmonicaHole? {
@@ -201,16 +199,19 @@ final class PracticeViewModel: ObservableObject {
     }
 
     func restoreSavedSongSelection(_ song: HarmonicaSong) {
-        suppressLayoutSyncForNextSelection = true
-        selectedSong = song
+        updateSelection(song, syncLayout: false)
     }
 
     func reloadFreestyleRecordings() {
         freestyleRecordings = recordingStore.loadAll()
-        rebuildMergedSongs(keepCurrentSelection: true)
+        rebuildMergedSongs(preferredSelectionID: selectedSong?.id)
     }
 
     func enterFreestyleMode() {
+        if shouldBindAudioService {
+            notePlaybackService.stop()
+            stopSelectedFreestyleAudio()
+        }
         isFreestyleMode = true
         updateLiveState(PracticeLiveState())
         currentNoteIndex = 0
@@ -232,7 +233,7 @@ final class PracticeViewModel: ObservableObject {
             _ = try stopFreestyleRecordingAndSave(selectSavedSong: false)
         }
         exitFreestyleMode()
-        selectedSong = song
+        updateSelection(song)
     }
 
     func startNewAttempt() {
@@ -266,11 +267,10 @@ final class PracticeViewModel: ObservableObject {
 
         let detectedPitch = NoteMapper.pitch(for: frequency)
 
-        if isFreestyleRecording {
-            processFreestyleCapture(pitch: detectedPitch, timestamp: timestamp ?? Date())
-        }
-
         guard let detectedPitch else {
+            if isFreestyleRecording {
+                processFreestyleCapture(pitch: nil, timestamp: timestamp ?? Date())
+            }
             updateLiveState(PracticeLiveState())
             hitStreak = 0
             hitHoldStartTime = nil
@@ -279,10 +279,17 @@ final class PracticeViewModel: ObservableObject {
         }
 
         guard !isReferenceNotePlaying, !isSynthesizedCoverPlaying, !isFreestylePlayingAudio else {
+            if isFreestyleRecording {
+                processFreestyleCapture(pitch: nil, timestamp: timestamp ?? Date())
+            }
             updateLiveState(PracticeLiveState(matchState: .idle, detectedPitch: detectedPitch))
             hitStreak = 0
             hitHoldStartTime = nil
             return
+        }
+
+        if isFreestyleRecording {
+            processFreestyleCapture(pitch: detectedPitch, timestamp: timestamp ?? Date())
         }
 
         if isFreestyleMode {
@@ -336,10 +343,11 @@ final class PracticeViewModel: ObservableObject {
         }
     }
 
-    func handleSelectedSongChange(from oldSong: HarmonicaSong?, to newSong: HarmonicaSong?) {
-        let shouldSuppressLayoutSync = suppressLayoutSyncForNextSelection
-        suppressLayoutSyncForNextSelection = false
-        guard oldSong?.id != newSong?.id else { return }
+    private func updateSelection(_ newSong: HarmonicaSong?, syncLayout: Bool = true) {
+        guard selectedSong?.id != newSong?.id else {
+            if selectedSong != newSong { selectedSong = newSong }
+            return
+        }
         if shouldBindAudioService {
             notePlaybackService.stop()
             stopSelectedFreestyleAudio()
@@ -351,18 +359,9 @@ final class PracticeViewModel: ObservableObject {
         updateLiveState(PracticeLiveState())
         isPracticeComplete = false
 
-        if isFreestyleRecording {
-            do {
-                try stopFreestyleRecordingAndSave(selectSavedSong: false)
-                scheduleNotice("Freestyle recording saved before switching songs.")
-            } catch {
-                scheduleNotice("Could not save current freestyle recording.")
-            }
-        }
-
         if let newSong, let recording = recordingBySongId[newSong.id] {
             selectedKey = recording.key
-            if !shouldSuppressLayoutSync,
+            if syncLayout,
                let recordedLayout = HarmonicaLayout(rawValue: recording.layoutRawValue) {
                 selectedLayout = recordedLayout
             }
@@ -370,11 +369,14 @@ final class PracticeViewModel: ObservableObject {
                 scheduleNotice("This saved recording has no captured notes.")
             }
         }
+        selectedSong = newSong
     }
 
     @MainActor
     func startFreestyleRecording() async throws {
-        guard activeFreestyleTake == nil, isFreestyleMode else { return }
+        guard activeFreestyleTake == nil, activeSongTake == nil, !isImportingSong, isFreestyleMode else { return }
+        notePlaybackService.stop()
+        stopSelectedFreestyleAudio()
 
         let recordingID = UUID()
         let createdAt = Date()
@@ -445,13 +447,18 @@ final class PracticeViewModel: ObservableObject {
         take.capturedNotes = captured
         let recording = makeRecording(from: take)
         guard recording.hasAudioPlayback || !captured.isEmpty else {
-            try discardTake(take)
-            scheduleNotice("Recording stopped before audio was available.")
+            let audioURL = recordingStore.audioURL(forFileName: take.audioFileName)
+            if FileManager.default.fileExists(atPath: audioURL.path) {
+                preserveTake(take, message: "The recorded audio could not be opened. You can discard this take.")
+            } else {
+                try discardTake(take)
+                scheduleNotice("Recording stopped before audio was available.")
+            }
             return nil
         }
         do {
             try recordingStore.savePendingTake(take)
-            try recordingStore.save(recording)
+            try recordingStore.save(recording, discardingAudioFrom: recording.hasAudioPlayback ? nil : take)
         } catch {
             preserveTake(take, message: "Could not save the freestyle recording: \(error.localizedDescription)")
             throw error
@@ -459,15 +466,12 @@ final class PracticeViewModel: ObservableObject {
 
         lastSuccessfulFreestyleRecordingID = recording.id
         freestyleRecordings = recordingStore.loadAll()
-        rebuildMergedSongs(keepCurrentSelection: !selectSavedSong)
-
-        if selectSavedSong, let justSaved = songs.first(where: { $0.id == recording.asSong.id }) {
-            selectedSong = justSaved
-            currentNoteIndex = 0
-        }
+        rebuildMergedSongs(preferredSelectionID: selectSavedSong ? recording.asSong.id : selectedSong?.id)
 
         if captured.isEmpty {
             scheduleNotice("Audio saved. No valid harmonica notes were captured.")
+        } else if !recording.hasAudioPlayback {
+            scheduleNotice("Saved captured notes to your practice library. The original audio could not be opened and was discarded.")
         }
 
         return recording
@@ -475,7 +479,7 @@ final class PracticeViewModel: ObservableObject {
 
     @MainActor
     func playSelectedFreestyleAudio() async throws {
-        guard let recording = selectedRecording else { return }
+        guard canStartPlayback, let recording = selectedRecording else { return }
         guard let audioURL = recordingStore.audioURL(for: recording) else {
             scheduleNotice("This freestyle session is notes-only.")
             return
@@ -490,10 +494,8 @@ final class PracticeViewModel: ObservableObject {
 
     @MainActor
     func playCurrentReferenceNote() async throws {
-        guard let event = currentTargetEvent else { return }
-        if isFreestylePlayingAudio {
-            stopSelectedFreestyleAudio()
-        }
+        guard canStartPlayback, let event = currentTargetEvent else { return }
+        stopSelectedFreestyleAudio()
         try await notePlaybackService.play(noteName: event.note, duration: event.duration)
     }
 
@@ -503,15 +505,17 @@ final class PracticeViewModel: ObservableObject {
 
     @MainActor
     func playSelectedSynthesizedCover() async throws {
-        guard let selectedSong else { return }
-        if isFreestylePlayingAudio {
-            stopSelectedFreestyleAudio()
-        }
+        guard canStartPlayback, let selectedSong else { return }
+        stopSelectedFreestyleAudio()
         try await notePlaybackService.play(events: selectedSong.notes)
     }
 
     func stopSelectedSynthesizedCover() {
         notePlaybackService.stop()
+    }
+
+    private var canStartPlayback: Bool {
+        !isFreestyleMode && activeFreestyleTake == nil && activeSongTake == nil
     }
 
     func renameRecording(id: UUID, to title: String) throws {
@@ -520,13 +524,7 @@ final class PracticeViewModel: ObservableObject {
             return
         }
 
-        let targetSongID = renamed.asSong.id
-        let wasSelected = selectedSong?.id == targetSongID
-        freestyleRecordings = recordingStore.loadAll()
-        rebuildMergedSongs(keepCurrentSelection: !wasSelected)
-        if wasSelected {
-            selectedSong = songs.first(where: { $0.id == targetSongID })
-        }
+        reloadFreestyleRecordings()
         scheduleNotice("Renamed to “\(renamed.title)”.")
     }
 
@@ -560,6 +558,9 @@ final class PracticeViewModel: ObservableObject {
 
     @discardableResult
     func authorizeSongImport() -> Bool {
+        successfulSongImports = libraryImportAllowance.count(
+            persistedImports: (try? recordingStore.successfulImportCount()) ?? successfulSongImports
+        )
         guard hasFullAccess || successfulSongImports < LibraryImportAllowance.freeSongCount else {
             requiresImportUnlock = true
             return false
@@ -573,7 +574,7 @@ final class PracticeViewModel: ObservableObject {
         source: RecordingSource = .importedSong,
         deleteSourceOnCompletion: Bool = false
     ) {
-        guard !isImportingSong, !isRecordingSong,
+        guard !isImportingSong, activeSongTake == nil,
               !source.countsTowardImportAllowance || authorizeSongImport() else {
             if deleteSourceOnCompletion { try? FileManager.default.removeItem(at: sourceURL) }
             return
@@ -599,8 +600,17 @@ final class PracticeViewModel: ObservableObject {
     ) {
         let recordingID = UUID()
         let fileExtension = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension.lowercased()
-        let audioFileName = "\(recordingID.uuidString).\(fileExtension)"
-        let destinationURL = recordingStore.audioURL(forFileName: audioFileName)
+        let store = recordingStore
+        let destinationURL: URL
+        do {
+            destinationURL = try store.prepareImportedAudio(id: recordingID, fileExtension: fileExtension)
+        } catch {
+            if deleteSourceOnCompletion { try? FileManager.default.removeItem(at: sourceURL) }
+            finishSongImport()
+            scheduleNotice("Could not prepare that audio file: \(error.localizedDescription)")
+            return
+        }
+        let audioFileName = destinationURL.lastPathComponent
         let title = titleOverride?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? sourceURL.deletingPathExtension().lastPathComponent
         let layout = selectedLayout
@@ -624,24 +634,20 @@ final class PracticeViewModel: ObservableObject {
                 }
             }
 
-            guard !cancellationToken.isCancelled else { return }
+            guard !cancellationToken.isCancelled else {
+                DispatchQueue.main.async { store.finishImportedAudio(at: destinationURL) }
+                return
+            }
 
             do {
-                try FileManager.default.createDirectory(
-                    at: destinationURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                if FileManager.default.fileExists(atPath: destinationURL.path) {
-                    try FileManager.default.removeItem(at: destinationURL)
-                }
                 if deleteSourceOnCompletion {
                     try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
                 } else {
                     try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
                 }
             } catch {
-                try? FileManager.default.removeItem(at: destinationURL)
                 DispatchQueue.main.async { [weak self] in
+                    store.finishImportedAudio(at: destinationURL)
                     guard let self, self.activeImportOperationID == operationID else { return }
                     self.finishSongImport()
                     self.scheduleNotice("Could not add that audio file: \(error.localizedDescription)")
@@ -659,13 +665,14 @@ final class PracticeViewModel: ObservableObject {
                 source: source,
                 operationID: operationID,
                 cancellationToken: cancellationToken,
+                stagedImportStore: store,
                 viewModel: self
             )
         }
     }
 
     func importSongFromMusicLibrary(assetURL: URL, title: String) {
-        guard !isImportingSong, !isRecordingSong else { return }
+        guard !isImportingSong, activeSongTake == nil else { return }
         guard authorizeSongImport() else { return }
 
         let operationID = UUID()
@@ -717,13 +724,14 @@ final class PracticeViewModel: ObservableObject {
 
     @MainActor
     func startSongRecording(title: String) async throws {
-        guard !isRecordingSong, !isImportingSong else { return }
+        guard activeSongTake == nil, !isImportingSong,
+              activeFreestyleTake == nil || isFreestyleRecording else { return }
         guard authorizeSongImport() else { return }
         if isFreestyleRecording {
             _ = try stopFreestyleRecordingAndSave(selectSavedSong: false)
         }
         notePlaybackService.stop()
-        guard activeSongTake == nil else { return }
+        stopSelectedFreestyleAudio()
         let id = UUID()
         let createdAt = Date()
         let fallbackTitle = "Recorded Song • \(DateFormatter.localizedString(from: createdAt, dateStyle: .medium, timeStyle: .short))"
@@ -828,6 +836,7 @@ final class PracticeViewModel: ObservableObject {
         operationID: UUID,
         cancellationToken: AnalysisCancellationToken,
         pendingTake: RecoverableSongTake? = nil,
+        stagedImportStore: FreestyleRecordingStore? = nil,
         viewModel: PracticeViewModel?
     ) {
         var lastReportedProgress = -1.0
@@ -849,15 +858,12 @@ final class PracticeViewModel: ObservableObject {
             )
 
             DispatchQueue.main.async {
+                defer { stagedImportStore?.finishImportedAudio(at: url) }
                 guard let viewModel,
                       viewModel.activeImportOperationID == operationID,
                       viewModel.importCancellationToken === cancellationToken,
-                      !cancellationToken.isCancelled else {
-                    if pendingTake == nil {
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                    return
-                }
+                      !cancellationToken.isCancelled else { return }
+                defer { viewModel.finishSongImport() }
 
                 let recording = FreestyleRecording(
                     id: recordingID,
@@ -873,19 +879,17 @@ final class PracticeViewModel: ObservableObject {
                 )
 
                 do {
-                    let previousLibrarySongCount = viewModel.freestyleRecordings
-                        .filter { $0.source.countsTowardImportAllowance }
-                        .count
-                    try viewModel.recordingStore.save(recording)
-                    if source.countsTowardImportAllowance {
-                        viewModel.successfulSongImports = viewModel.libraryImportAllowance.recordSuccessfulImport(
-                            existingLibrarySongs: previousLibrarySongCount
-                        )
+                    if source.countsTowardImportAllowance && !viewModel.authorizeSongImport() {
+                        if var take = pendingTake {
+                            take.duration = max(take.duration, analysis.duration)
+                            take.capturedNotes = analysis.notes
+                            take.arrangement = analysis.arrangement
+                            viewModel.preserveTake(take, message: "Your recording is ready to save when you unlock more imports.")
+                        }
+                        return
                     }
-                    viewModel.freestyleRecordings = viewModel.recordingStore.loadAll()
-                    viewModel.rebuildMergedSongs(keepCurrentSelection: false)
-                    viewModel.selectedSong = viewModel.songs.first(where: { $0.id == recording.asSong.id })
-                    viewModel.isFreestyleMode = false
+                    try viewModel.saveLibraryRecording(recording)
+                    viewModel.selectImportedRecording(recording)
                     viewModel.lastSuccessfulSongImportID = recording.id
                     viewModel.recoverableSongTakes.removeAll { $0.id == recordingID }
                     viewModel.scheduleNotice(viewModel.analysisNotice(analysis))
@@ -896,18 +900,13 @@ final class PracticeViewModel: ObservableObject {
                         take.arrangement = analysis.arrangement
                         viewModel.preserveTake(take, message: "Could not save the recorded song: \(error.localizedDescription)")
                     } else {
-                        try? FileManager.default.removeItem(at: url)
                         viewModel.scheduleNotice("Could not save the imported song: \(error.localizedDescription)")
                     }
                 }
-
-                viewModel.finishSongImport()
             }
         } catch {
-            if pendingTake == nil {
-                try? FileManager.default.removeItem(at: url)
-            }
             DispatchQueue.main.async {
+                stagedImportStore?.finishImportedAudio(at: url)
                 guard let viewModel,
                       viewModel.activeImportOperationID == operationID,
                       viewModel.importCancellationToken === cancellationToken else { return }
@@ -935,25 +934,24 @@ final class PracticeViewModel: ObservableObject {
         guard take.isFreestyle || authorizeSongImport() else { return }
         let recording = makeRecording(from: take)
         guard recording.hasAudioPlayback || !recording.notes.isEmpty else {
-            scheduleNotice("The recorded audio file is no longer available.")
+            scheduleNotice("The recorded audio could not be opened. You can discard this take.")
             return
         }
 
         do {
-            let previousCount = freestyleRecordings.filter { $0.source.countsTowardImportAllowance }.count
-            try recordingStore.save(recording)
+            try saveLibraryRecording(recording, discardingAudioFrom: recording.hasAudioPlayback ? nil : take)
             if recording.source.countsTowardImportAllowance {
-                successfulSongImports = libraryImportAllowance.recordSuccessfulImport(existingLibrarySongs: previousCount)
                 lastSuccessfulSongImportID = recording.id
             } else {
                 lastSuccessfulFreestyleRecordingID = recording.id
             }
             recoverableSongTakes.removeAll { $0.id == id }
-            freestyleRecordings = recordingStore.loadAll()
-            rebuildMergedSongs(keepCurrentSelection: false)
-            selectedSong = songs.first(where: { $0.id == recording.asSong.id })
-            isFreestyleMode = false
-            scheduleNotice("Recording saved to your practice library.")
+            selectImportedRecording(recording)
+            if recording.hasAudioPlayback {
+                scheduleNotice("Recording saved to your practice library.")
+            } else {
+                scheduleNotice("Saved captured notes to your practice library. The original audio could not be opened and was discarded.")
+            }
         } catch {
             scheduleNotice("Could not save recording: \(error.localizedDescription)")
         }
@@ -971,16 +969,16 @@ final class PracticeViewModel: ObservableObject {
 
     private func makeRecording(from take: RecoverableSongTake) -> FreestyleRecording {
         let url = recordingStore.audioURL(forFileName: take.audioFileName)
-        let hasAudio = FileManager.default.fileExists(atPath: url.path)
+        let finalizedDuration = AudioEngineService.finalizedRecordingDuration(at: url)
         return FreestyleRecording(
             id: take.id,
             title: take.title,
             createdAt: take.createdAt,
             key: take.key,
             layoutRawValue: take.layoutRawValue,
-            audioFileName: hasAudio ? take.audioFileName : nil,
+            audioFileName: finalizedDuration != nil ? take.audioFileName : nil,
             notes: take.capturedNotes,
-            duration: take.duration > 0 ? take.duration : (AudioEngineService.finalizedRecordingDuration(at: url) ?? 0),
+            duration: take.duration > 0 ? take.duration : (finalizedDuration ?? 0),
             source: take.isFreestyle ? .freestyle : .recordedSong,
             arrangement: take.arrangement
         )
@@ -1046,7 +1044,7 @@ final class PracticeViewModel: ObservableObject {
     }
 
     func importSong(fromLink linkText: String) {
-        guard !isImportingSong, !isRecordingSong else { return }
+        guard !isImportingSong, activeSongTake == nil else { return }
         guard authorizeSongImport() else { return }
 
         let descriptor: SongLinkDescriptor
@@ -1119,6 +1117,7 @@ final class PracticeViewModel: ObservableObject {
         _ transcription: LinkedSongTranscription,
         layout: HarmonicaLayout
     ) throws {
+        guard authorizeSongImport() else { return }
         let recording = FreestyleRecording(
             id: UUID(),
             title: transcription.title,
@@ -1131,19 +1130,29 @@ final class PracticeViewModel: ObservableObject {
             source: .linkedSong,
             arrangement: transcription.arrangement
         )
-        let previousCount = freestyleRecordings.filter { $0.source.countsTowardImportAllowance }.count
-        try recordingStore.save(recording)
-        successfulSongImports = libraryImportAllowance.recordSuccessfulImport(existingLibrarySongs: previousCount)
-        freestyleRecordings = recordingStore.loadAll()
-        rebuildMergedSongs(keepCurrentSelection: false)
-        selectedSong = songs.first(where: { $0.id == recording.asSong.id })
-        isFreestyleMode = false
+        try saveLibraryRecording(recording)
+        selectImportedRecording(recording)
         lastSuccessfulSongImportID = recording.id
         scheduleNotice("Linked song added with \(recording.notes.count) harmonica notes.")
     }
 
-    func removeSelectedFreestyleAudio() throws {
-        guard let recording = selectedRecording else { return }
+    private func saveLibraryRecording(_ recording: FreestyleRecording, discardingAudioFrom take: RecoverableSongTake? = nil) throws {
+        let count = try recordingStore.save(recording, importCountFloor: successfulSongImports, discardingAudioFrom: take)
+        successfulSongImports = libraryImportAllowance.count(persistedImports: count)
+    }
+
+    private func selectImportedRecording(_ recording: FreestyleRecording) {
+        if isFreestyleRecording {
+            // A failed save leaves the freestyle take available for recovery.
+            _ = try? stopFreestyleRecordingAndSave(selectSavedSong: false)
+        }
+        exitFreestyleMode()
+        freestyleRecordings = recordingStore.loadAll()
+        rebuildMergedSongs(preferredSelectionID: recording.asSong.id)
+    }
+
+    func removeFreestyleAudio(id: UUID) throws {
+        guard let recording = freestyleRecordings.first(where: { $0.id == id }) else { return }
         guard recording.hasAudioPlayback else {
             scheduleNotice("Background audio is already removed.")
             return
@@ -1152,7 +1161,7 @@ final class PracticeViewModel: ObservableObject {
             throw FreestyleRecordingStoreError.cannotRemoveAudioWithoutNotes
         }
 
-        if isFreestylePlayingAudio {
+        if selectedRecording?.id == id, isFreestylePlayingAudio {
             stopSelectedFreestyleAudio()
         }
 
@@ -1195,21 +1204,20 @@ final class PracticeViewModel: ObservableObject {
                 max(0, sorted.count - 1),
                 Int(Double(max(0, sorted.count - 1)) * 0.9)
             )
-            let noiseFloor = sorted.isEmpty ? 0.005 : sorted[percentileIndex]
-            self.sensitivity = min(0.2, max(0.012, noiseFloor * 1.8))
             self.isCalibratingSensitivity = false
+            self.calibrationTask = nil
             self.calibrationAmplitudes.removeAll(keepingCapacity: true)
+            guard !sorted.isEmpty else {
+                self.scheduleNotice("No microphone samples were available to calibrate sensitivity.")
+                return
+            }
+            self.sensitivity = min(0.2, max(0.012, sorted[percentileIndex] * 1.8))
             self.scheduleNotice("Microphone sensitivity calibrated to this room.")
         }
     }
 
     func handleAppDidEnterBackground() {
-        if isCalibratingSensitivity {
-            calibrationTask?.cancel()
-            calibrationTask = nil
-            isCalibratingSensitivity = false
-            calibrationAmplitudes.removeAll(keepingCapacity: true)
-        }
+        cancelSensitivityCalibration()
         if isFreestyleRecording {
             do {
                 try stopFreestyleRecordingAndSave(selectSavedSong: false, interrupted: true)
@@ -1231,10 +1239,16 @@ final class PracticeViewModel: ObservableObject {
     }
 
     private func handleAudioSessionInterruption() {
+        cancelSensitivityCalibration()
         if isFreestyleRecording {
             do {
-                try stopFreestyleRecordingAndSave(selectSavedSong: false, interrupted: true)
-                scheduleNotice("Freestyle recording saved after audio interruption.")
+                if let saved = try stopFreestyleRecordingAndSave(selectSavedSong: false, interrupted: true) {
+                    if saved.hasAudioPlayback {
+                        scheduleNotice("Freestyle recording saved after audio interruption.")
+                    } else {
+                        scheduleNotice("Saved captured notes after audio interruption. The original audio could not be opened and was discarded.")
+                    }
+                }
             } catch {
                 scheduleNotice("Freestyle recording interrupted and preserved for recovery.")
             }
@@ -1242,6 +1256,13 @@ final class PracticeViewModel: ObservableObject {
         if isRecordingSong {
             preserveInterruptedSongTake(message: "Song recording was interrupted. You can analyze or keep the audio.")
         }
+    }
+
+    private func cancelSensitivityCalibration() {
+        calibrationTask?.cancel()
+        calibrationTask = nil
+        isCalibratingSensitivity = false
+        calibrationAmplitudes.removeAll(keepingCapacity: true)
     }
 
     private func preserveInterruptedSongTake(message: String) {
@@ -1261,9 +1282,7 @@ final class PracticeViewModel: ObservableObject {
         }
     }
 
-    private func rebuildMergedSongs(keepCurrentSelection: Bool) {
-        let previousSelectionID = keepCurrentSelection ? selectedSong?.id : nil
-
+    private func rebuildMergedSongs(preferredSelectionID: String? = nil) {
         let freestyleSongs = freestyleRecordings.map(\.asSong)
         songs = bundledSongs + freestyleSongs
 
@@ -1273,11 +1292,7 @@ final class PracticeViewModel: ObservableObject {
         }
         recordingBySongId = map
 
-        if let previousSelectionID, let matched = songs.first(where: { $0.id == previousSelectionID }) {
-            selectedSong = matched
-        } else {
-            selectedSong = songs.first
-        }
+        updateSelection(songs.first(where: { $0.id == preferredSelectionID }) ?? songs.first)
     }
 
     private func processFreestyleCapture(pitch: NotePitch?, timestamp: Date) {
@@ -1381,13 +1396,16 @@ final class PracticeViewModel: ObservableObject {
             } catch {
                 return
             }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.noticeMessage = nil
         }
     }
 
     private func bindAudioService() {
         audioService.onAudioInterruption = { [weak self] in
+            self?.handleAudioSessionInterruption()
+        }
+        audioService.onRecorderEnded = { [weak self] in
             self?.handleAudioSessionInterruption()
         }
 

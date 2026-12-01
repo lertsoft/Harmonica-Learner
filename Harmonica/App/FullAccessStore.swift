@@ -11,13 +11,28 @@ final class FullAccessStore: ObservableObject {
     @Published private(set) var hasCheckedEntitlement = false
     @Published private(set) var isBusy = false
     @Published private(set) var isLoadingProduct = false
-    @Published var errorMessage: String?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var productErrorMessage: String?
 
+    private let readEntitlement: @MainActor () async -> Bool
+    private let fetchProduct: @MainActor () async throws -> Product?
+    private let syncAppStore: @MainActor () async throws -> Void
     private var startupTask: Task<Void, Never>?
     private var productLoadTask: Task<Void, Never>?
     private var transactionUpdatesTask: Task<Void, Never>?
+    private var entitlementRefreshTask: Task<Void, Never>?
+    private var entitlementRefreshRequested = false
 
-    init() {
+    init(
+        readEntitlement: (@MainActor () async -> Bool)? = nil,
+        fetchProduct: (@MainActor () async throws -> Product?)? = nil,
+        syncAppStore: (@MainActor () async throws -> Void)? = nil,
+        startObserving: Bool = true
+    ) {
+        self.readEntitlement = readEntitlement ?? Self.readCurrentEntitlement
+        self.fetchProduct = fetchProduct ?? Self.fetchCurrentProduct
+        self.syncAppStore = syncAppStore ?? { try await AppStore.sync() }
+        guard startObserving else { return }
         startupTask = Task { [weak self] in
             guard let self else { return }
             await self.refreshEntitlement()
@@ -40,26 +55,32 @@ final class FullAccessStore: ObservableObject {
         startupTask?.cancel()
         productLoadTask?.cancel()
         transactionUpdatesTask?.cancel()
+        entitlementRefreshTask?.cancel()
     }
 
-    func loadProduct() async {
+    func loadProduct(clearActionError: Bool = false) async {
+        if clearActionError {
+            errorMessage = nil
+        }
         if let existing = productLoadTask {
             await existing.value
             return
+        }
+        if clearActionError {
+            productErrorMessage = nil
         }
         isLoadingProduct = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                self.product = try await Product.products(for: [Self.productID])
-                    .first(where: { $0.type == .nonConsumable })
+                self.product = try await self.fetchProduct()
                 if self.product == nil {
-                    self.errorMessage = "The purchase is not available yet. Please try again later."
+                    self.productErrorMessage = "The purchase is not available yet. Please try again later."
                 } else {
-                    self.errorMessage = nil
+                    self.productErrorMessage = nil
                 }
             } catch {
-                self.errorMessage = "Could not load the purchase: \(error.localizedDescription)"
+                self.productErrorMessage = "Could not load the purchase: \(error.localizedDescription)"
             }
         }
         productLoadTask = task
@@ -68,17 +89,44 @@ final class FullAccessStore: ObservableObject {
         isLoadingProduct = false
     }
 
+    private static func fetchCurrentProduct() async throws -> Product? {
+        try await Product.products(for: [Self.productID])
+            .first(where: { $0.type == .nonConsumable })
+    }
+
     func refreshEntitlement() async {
-        var entitled = false
+        entitlementRefreshRequested = true
+        if let task = entitlementRefreshTask {
+            await task.value
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.entitlementRefreshTask = nil }
+            while self.entitlementRefreshRequested && !Task.isCancelled {
+                self.entitlementRefreshRequested = false
+                let entitled = await self.readEntitlement()
+                guard !Task.isCancelled else { return }
+                if !self.entitlementRefreshRequested {
+                    self.hasFullAccess = entitled
+                    self.hasCheckedEntitlement = true
+                }
+            }
+        }
+        entitlementRefreshTask = task
+        await task.value
+    }
+
+    private static func readCurrentEntitlement() async -> Bool {
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
                transaction.productID == Self.productID,
                transaction.revocationDate == nil {
-                entitled = true
+                return true
             }
         }
-        hasFullAccess = entitled
-        hasCheckedEntitlement = true
+        return false
     }
 
     func purchase() async {
@@ -117,7 +165,7 @@ final class FullAccessStore: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         do {
-            try await AppStore.sync()
+            try await syncAppStore()
             await refreshEntitlement()
             if !hasFullAccess {
                 errorMessage = "No full-access purchase was found for this Apple Account."

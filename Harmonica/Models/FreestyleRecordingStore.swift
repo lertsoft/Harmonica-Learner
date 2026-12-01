@@ -3,6 +3,7 @@ import Foundation
 enum FreestyleRecordingStoreError: LocalizedError {
     case unableToCreateStorage
     case unreadableIndex(Error)
+    case invalidImportDestination
     case cannotRemoveAudioWithoutNotes
     case audioRemovalPending
 
@@ -12,6 +13,8 @@ enum FreestyleRecordingStoreError: LocalizedError {
             return "Unable to create local freestyle recording storage."
         case .unreadableIndex:
             return "Unable to read your saved practice library without risking existing songs."
+        case .invalidImportDestination:
+            return "A unique destination for the imported audio could not be created."
         case .cannotRemoveAudioWithoutNotes:
             return "Audio-only recordings have no captured notes. Delete the recording instead."
         case .audioRemovalPending:
@@ -21,8 +24,19 @@ enum FreestyleRecordingStoreError: LocalizedError {
 }
 
 final class FreestyleRecordingStore {
+    private struct LibraryIndex: Codable {
+        let recordings: [FreestyleRecording]
+        let successfulImports: Int
+    }
+
+    private struct PendingAudioRemoval: Codable {
+        let fileName: String
+        let requiredCommittedRecordingID: UUID?
+    }
+
     static let shared = FreestyleRecordingStore()
-    private static var sharedCaches: [URL: [FreestyleRecording]] = [:]
+    private static var sharedCaches: [URL: LibraryIndex] = [:]
+    private static var activeImportMarkers: Set<URL> = []
 
     private let fileManager: FileManager
     private let encoder: JSONEncoder
@@ -45,18 +59,35 @@ final class FreestyleRecordingStore {
     /// Throws if the index exists but cannot be read or decoded so callers
     /// never overwrite existing recordings with an empty array.
     func loadAllStrict() throws -> [FreestyleRecording] {
+        try loadIndex().recordings
+    }
+
+    func successfulImportCount() throws -> Int {
+        try loadIndex().successfulImports
+    }
+
+    private func loadIndex() throws -> LibraryIndex {
         try ensureStorageDirectories()
         let cacheKey = indexURL.standardizedFileURL
         if let cached = Self.sharedCaches[cacheKey] {
             return cached
         }
         guard fileManager.fileExists(atPath: indexURL.path) else {
-            Self.sharedCaches[cacheKey] = []
-            return []
+            let index = LibraryIndex(recordings: [], successfulImports: 0)
+            Self.sharedCaches[cacheKey] = index
+            return index
         }
         do {
             let data = try Data(contentsOf: indexURL)
-            let decoded = try decoder.decode([FreestyleRecording].self, from: data)
+            let decoded: LibraryIndex
+            if let legacy = try? decoder.decode([FreestyleRecording].self, from: data) {
+                decoded = LibraryIndex(
+                    recordings: legacy,
+                    successfulImports: legacy.filter { $0.source.countsTowardImportAllowance }.count
+                )
+            } else {
+                decoded = try decoder.decode(LibraryIndex.self, from: data)
+            }
             Self.sharedCaches[cacheKey] = decoded
             return decoded
         } catch {
@@ -68,6 +99,7 @@ final class FreestyleRecordingStore {
         do {
             let decoded = try loadAllStrict()
             retryAudioRemovals(referencedBy: decoded)
+            retryImportedAudioCleanup(referencedBy: decoded)
             var normalized: [FreestyleRecording] = []
             normalized.reserveCapacity(decoded.count)
 
@@ -101,20 +133,46 @@ final class FreestyleRecordingStore {
         }
     }
 
-    func save(_ recording: FreestyleRecording) throws {
-        try ensureStorageDirectories()
-        var all = try loadAllStrict().filter { $0.id != recording.id }
+    @discardableResult
+    func save(
+        _ recording: FreestyleRecording,
+        importCountFloor: Int = 0,
+        discardingAudioFrom take: RecoverableSongTake? = nil
+    ) throws -> Int {
+        let index = try loadIndex()
+        var all = index.recordings.filter { $0.id != recording.id }
+        let isNewImport = all.count == index.recordings.count && recording.source.countsTowardImportAllowance
+        let previousCount = max(index.successfulImports, importCountFloor)
+        let successfulImports = isNewImport && previousCount < Int.max ? previousCount + 1 : previousCount
         all.append(recording)
-        try writeIndex(all.sorted { $0.createdAt > $1.createdAt })
+        let sorted = all.sorted { $0.createdAt > $1.createdAt }
+        if let take {
+            do {
+                try writeIndex(
+                    sorted,
+                    removingAudioFile: take.audioFileName,
+                    id: take.id,
+                    successfulImports: successfulImports,
+                    requiresCommittedRecordingID: recording.id
+                )
+            } catch FreestyleRecordingStoreError.audioRemovalPending {
+                // The recording committed. The existing cleanup journal will retry the unlink.
+            }
+        } else {
+            try writeIndex(sorted, successfulImports: successfulImports)
+        }
         try? removePendingTake(id: recording.id)
+        return successfulImports
     }
 
     func delete(id: UUID) throws {
         try ensureStorageDirectories()
         var all = try loadAllStrict()
         guard let index = all.firstIndex(where: { $0.id == id }) else { return }
+        // A leftover recovery manifest must not offer this item again after its row is gone.
+        try removePendingTake(id: id)
         let recording = all.remove(at: index)
-        try writeIndex(all, removingAudioFrom: recording)
+        try writeIndex(all, removingAudioFile: recording.audioFileName, id: recording.id)
     }
 
     @discardableResult
@@ -167,7 +225,12 @@ final class FreestyleRecordingStore {
             arrangement: existing.arrangement
         )
         all[index] = updated
-        try writeIndex(all, removingAudioFrom: existing)
+        try writeIndex(
+            all,
+            removingAudioFile: existing.audioFileName,
+            id: existing.id,
+            requiresCommittedRecordingID: existing.id
+        )
         return updated
     }
 
@@ -181,7 +244,8 @@ final class FreestyleRecordingStore {
     }
 
     func loadPendingTakes() -> [RecoverableSongTake] {
-        let savedIDs = (try? loadAllStrict()).map { Set($0.map(\.id)) } ?? []
+        guard let saved = try? loadAllStrict() else { return [] }
+        let savedIDs = Set(saved.map(\.id))
         let files = (try? fileManager.contentsOfDirectory(at: pendingTakesDirectory, includingPropertiesForKeys: nil)) ?? []
         return files.compactMap { url in
             guard let data = try? Data(contentsOf: url),
@@ -198,8 +262,38 @@ final class FreestyleRecordingStore {
     }
 
     func discardPendingTake(_ take: RecoverableSongTake) throws {
-        try removeIfPresent(audioURL(forFileName: take.audioFileName))
+        let saved = try loadAllStrict()
+        if !saved.contains(where: { $0.audioFileName == take.audioFileName }) {
+            try removeIfPresent(audioURL(forFileName: take.audioFileName))
+        }
         try removePendingTake(id: take.id)
+    }
+
+    // Mark the destination before a worker can put bytes there. The marker
+    // remains until either the index owns the file or the file has been removed.
+    func prepareImportedAudio(id: UUID, fileExtension: String) throws -> URL {
+        try ensureStorageDirectories()
+        guard !fileExtension.isEmpty, !fileExtension.contains("/"), !fileExtension.contains(".") else {
+            throw FreestyleRecordingStoreError.invalidImportDestination
+        }
+        let fileName = "\(id.uuidString).\(fileExtension)"
+        let marker = importMarker(for: fileName)
+        let destination = audioURL(forFileName: fileName)
+        guard !fileManager.fileExists(atPath: marker.path),
+              !fileManager.fileExists(atPath: destination.path) else {
+            throw FreestyleRecordingStoreError.invalidImportDestination
+        }
+        try fileManager.createDirectory(at: pendingImportsDirectory, withIntermediateDirectories: true)
+        try Data().write(to: marker, options: .atomic)
+        Self.activeImportMarkers.insert(marker)
+        return destination
+    }
+
+    func finishImportedAudio(at url: URL) {
+        let marker = importMarker(for: url.lastPathComponent)
+        Self.activeImportMarkers.remove(marker)
+        guard fileManager.fileExists(atPath: marker.path), let saved = try? loadAllStrict() else { return }
+        reconcileImportedAudio(marker: marker, referencedFiles: Set(saved.compactMap(\.audioFileName)))
     }
 
     func audioURL(for recording: FreestyleRecording) -> URL? {
@@ -238,19 +332,55 @@ final class FreestyleRecordingStore {
         documentsDirectoryURL.appendingPathComponent("PendingAudioRemovals", isDirectory: true)
     }
 
-    private func writeIndex(_ recordings: [FreestyleRecording], removingAudioFrom recording: FreestyleRecording) throws {
-        guard let fileName = recording.audioFileName, !fileName.isEmpty,
+    private var pendingImportsDirectory: URL {
+        documentsDirectoryURL.appendingPathComponent("PendingAudioImports", isDirectory: true)
+    }
+
+    private func importMarker(for fileName: String) -> URL {
+        pendingImportsDirectory.appendingPathComponent(fileName).standardizedFileURL
+    }
+
+    private func retryImportedAudioCleanup(referencedBy recordings: [FreestyleRecording]) {
+        guard let markers = try? fileManager.contentsOfDirectory(at: pendingImportsDirectory, includingPropertiesForKeys: nil) else { return }
+        let referencedFiles = Set(recordings.compactMap(\.audioFileName))
+        for marker in markers where !Self.activeImportMarkers.contains(marker.standardizedFileURL) {
+            reconcileImportedAudio(marker: marker, referencedFiles: referencedFiles)
+        }
+    }
+
+    private func reconcileImportedAudio(marker: URL, referencedFiles: Set<String>) {
+        let fileName = marker.lastPathComponent
+        guard UUID(uuidString: marker.deletingPathExtension().lastPathComponent) != nil else { return }
+        if referencedFiles.contains(fileName) {
+            try? removeIfPresent(marker)
+        } else {
+            try? finishAudioRemoval(fileName: fileName, marker: marker)
+        }
+    }
+
+    private func writeIndex(
+        _ recordings: [FreestyleRecording],
+        removingAudioFile fileName: String?,
+        id: UUID,
+        successfulImports: Int? = nil,
+        requiresCommittedRecordingID: UUID? = nil
+    ) throws {
+        guard let fileName, !fileName.isEmpty,
               !recordings.contains(where: { $0.audioFileName == fileName }) else {
-            try writeIndex(recordings)
+            try writeIndex(recordings, successfulImports: successfulImports)
             return
         }
 
         // The marker survives a crash between committing the index and deleting the audio.
         try fileManager.createDirectory(at: pendingRemovalsDirectory, withIntermediateDirectories: true)
-        let marker = pendingRemovalsDirectory.appendingPathComponent(recording.id.uuidString)
-        try encoder.encode(fileName).write(to: marker, options: .atomic)
+        let marker = pendingRemovalsDirectory.appendingPathComponent(id.uuidString)
+        let removal = PendingAudioRemoval(
+            fileName: fileName,
+            requiredCommittedRecordingID: requiresCommittedRecordingID
+        )
+        try encoder.encode(removal).write(to: marker, options: .atomic)
         do {
-            try writeIndex(recordings)
+            try writeIndex(recordings, successfulImports: successfulImports)
         } catch {
             try? removeIfPresent(marker)
             throw error
@@ -265,14 +395,26 @@ final class FreestyleRecordingStore {
     private func retryAudioRemovals(referencedBy recordings: [FreestyleRecording]) {
         guard let markers = try? fileManager.contentsOfDirectory(at: pendingRemovalsDirectory, includingPropertiesForKeys: nil) else { return }
         let referencedFiles = Set(recordings.compactMap(\.audioFileName))
+        let committedIDs = Set(recordings.map(\.id))
         for marker in markers {
-            guard let data = try? Data(contentsOf: marker),
-                  let fileName = try? decoder.decode(String.self, from: data) else { continue }
-            if referencedFiles.contains(fileName) {
+            guard let data = try? Data(contentsOf: marker) else { continue }
+            let removal: PendingAudioRemoval
+            if let decoded = try? decoder.decode(PendingAudioRemoval.self, from: data) {
+                removal = decoded
+            } else if let legacyFileName = try? decoder.decode(String.self, from: data) {
+                removal = PendingAudioRemoval(fileName: legacyFileName, requiredCommittedRecordingID: nil)
+            } else {
+                continue
+            }
+
+            if referencedFiles.contains(removal.fileName) {
                 // The index still points to the file, so the deletion never committed.
                 try? removeIfPresent(marker)
+            } else if let requiredID = removal.requiredCommittedRecordingID, !committedIDs.contains(requiredID) {
+                // The notes-only row never committed, so preserve the pending audio file.
+                try? removeIfPresent(marker)
             } else {
-                try? finishAudioRemoval(fileName: fileName, marker: marker)
+                try? finishAudioRemoval(fileName: removal.fileName, marker: marker)
             }
         }
     }
@@ -305,9 +447,11 @@ final class FreestyleRecordingStore {
         try fileManager.createDirectory(at: audioDirectoryURL, withIntermediateDirectories: true)
     }
 
-    private func writeIndex(_ recordings: [FreestyleRecording]) throws {
-        let data = try encoder.encode(recordings)
+    private func writeIndex(_ recordings: [FreestyleRecording], successfulImports: Int? = nil) throws {
+        let count = try successfulImports ?? loadIndex().successfulImports
+        let index = LibraryIndex(recordings: recordings, successfulImports: count)
+        let data = try encoder.encode(index)
         try data.write(to: indexURL, options: .atomic)
-        Self.sharedCaches[indexURL.standardizedFileURL] = recordings
+        Self.sharedCaches[indexURL.standardizedFileURL] = index
     }
 }

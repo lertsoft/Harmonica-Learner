@@ -35,7 +35,7 @@ enum UITestFixtures {
             ],
             duration: 1
         )
-        try? store.save(recording)
+        _ = try? store.save(recording)
     }
 
     /// Matches the dense imported-song screen without depending on audio analysis.
@@ -62,7 +62,7 @@ enum UITestFixtures {
                 transpositionSemitones: -5, detectedChordCount: 412, octaveShift: 2
             )
         )
-        try? FreestyleRecordingStore.shared.save(recording)
+        _ = try? FreestyleRecordingStore.shared.save(recording)
         UserDefaults.standard.set(recording.asSong.id, forKey: AppStorageKeys.selectedSongID)
     }
 

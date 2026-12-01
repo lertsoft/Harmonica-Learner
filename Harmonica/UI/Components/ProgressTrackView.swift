@@ -20,7 +20,7 @@ struct ProgressTrackView: View {
     private var noteSpacing: CGFloat { min(16, max(8, scaledNoteSpacing)) }
 
     private var visibleIndices: [Int] {
-        guard let song, !song.notes.isEmpty else { return [] }
+        guard let song, song.notes.indices.contains(currentNoteIndex) else { return [] }
         let lowerBound = max(0, currentNoteIndex - 3)
         let upperBound = min(song.notes.count - 1, currentNoteIndex + 3)
         return Array(lowerBound...upperBound)

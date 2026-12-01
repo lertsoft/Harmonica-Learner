@@ -10,18 +10,12 @@ struct LibraryImportAllowance {
         self.defaults = defaults
     }
 
-    func count(existingLibrarySongs: Int) -> Int {
-        let count = max(defaults.integer(forKey: Self.storageKey), existingLibrarySongs)
-        if count > defaults.integer(forKey: Self.storageKey) {
+    func count(persistedImports: Int) -> Int {
+        let legacyCount = defaults.integer(forKey: Self.storageKey)
+        let count = max(legacyCount, persistedImports)
+        if count > legacyCount {
             defaults.set(count, forKey: Self.storageKey)
         }
         return count
-    }
-
-    @discardableResult
-    func recordSuccessfulImport(existingLibrarySongs: Int) -> Int {
-        let newCount = count(existingLibrarySongs: existingLibrarySongs) + 1
-        defaults.set(newCount, forKey: Self.storageKey)
-        return newCount
     }
 }

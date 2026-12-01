@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { playHarmonicaSound, HARMONICA_C_MAP } from './audio';
 
 	interface Props {
@@ -13,6 +14,9 @@
 	let direction = $state<'blow' | 'draw'>('blow');
 	let activeHole = $state<number | null>(null);
 	let lastPlayed = $state<{ hole: number; dir: 'blow' | 'draw'; note: string; freq: number } | null>(null);
+	let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+
+	onDestroy(() => clearTimeout(highlightTimer));
 
 	function playHole(hole: number, dir = direction) {
 		const info = HARMONICA_C_MAP[hole];
@@ -21,10 +25,10 @@
 		activeHole = hole;
 		lastPlayed = { hole, dir, note: target.note, freq: target.freq };
 		playHarmonicaSound(target.freq, 0.65);
-		setTimeout(() => {
-			if (activeHole === hole) {
-				activeHole = null;
-			}
+		clearTimeout(highlightTimer);
+		highlightTimer = setTimeout(() => {
+			activeHole = null;
+			highlightTimer = undefined;
 		}, 600);
 	}
 

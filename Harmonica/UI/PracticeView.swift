@@ -22,7 +22,7 @@ struct PracticeView: View {
         }
     }
 
-    private enum PendingPostDismissAction {
+    private enum PendingPostDismissAction: Equatable {
         case showSheet(ActiveSheet)
         case showOnboarding
         case showFileImporter
@@ -52,6 +52,7 @@ struct PracticeView: View {
     @State private var permissionAlertMessage: String?
     @State private var errorAlertMessage: String?
     @State private var showRemoveAudioConfirm = false
+    @State private var pendingRemoveAudioID: UUID?
     @State private var showDeleteRecordingConfirm = false
     @State private var pendingDeleteRecordingID: UUID?
     @State private var showRenamePrompt = false
@@ -61,7 +62,10 @@ struct PracticeView: View {
     @State private var songLinkText = ""
     @State private var renameText = ""
     @State private var recordedSongTitle = ""
-    @State private var isStartingSongRecording = false
+    @State private var microphoneRequestID: UUID?
+    @State private var microphoneStartTask: Task<Void, Never>?
+    @State private var musicLibraryRequestID: UUID?
+    @State private var songRecordingRequestID: UUID?
     @State private var songRecordingStartTask: Task<Void, Never>?
     @State private var lastMissHapticDate = Date.distantPast
     @State private var hasRestoredPreferences = false
@@ -71,6 +75,8 @@ struct PracticeView: View {
     #if DEBUG
     @State private var interceptedReviewRequestCount = 0
     #endif
+
+    private var isStartingSongRecording: Bool { songRecordingRequestID != nil }
 
     var body: some View {
         practiceScreen
@@ -86,19 +92,17 @@ struct PracticeView: View {
                 viewModel.hasFullAccess = unlocked
                 if unlocked {
                     viewModel.requiresImportUnlock = false
-                    if activeSheet == .purchaseUnlock {
-                        if let resumeAction = pendingUnlockedImportAction {
-                            pendingUnlockedImportAction = nil
-                            pendingPostDismissAction = resumeAction
-                        }
+                    if activeSheet == .purchaseUnlock || pendingPostDismissAction == .showSheet(.purchaseUnlock) {
+                        pendingPostDismissAction = pendingUnlockedImportAction
                         activeSheet = nil
-                    } else {
-                        pendingUnlockedImportAction = nil
                     }
+                    pendingUnlockedImportAction = nil
                 }
             }
             .onChange(of: viewModel.requiresImportUnlock) { _, required in
                 if required {
+                    guard !fullAccessStore.hasFullAccess,
+                          pendingPostDismissAction != .showSheet(.purchaseUnlock) else { return }
                     presentSheet(.purchaseUnlock)
                 } else if activeSheet == .purchaseUnlock {
                     activeSheet = nil
@@ -125,6 +129,8 @@ struct PracticeView: View {
                 if newPhase == .background {
                     pendingReviewPromptTask?.cancel()
                     callAndResponseTask?.cancel()
+                    cancelMicrophoneStart()
+                    musicLibraryRequestID = nil
                     cancelPendingSongRecordingStart()
                     viewModel.handleAppDidEnterBackground()
                 }
@@ -142,6 +148,9 @@ struct PracticeView: View {
                 pendingReviewPromptTask = nil
                 callAndResponseTask?.cancel()
                 callAndResponseTask = nil
+                cancelMicrophoneStart()
+                musicLibraryRequestID = nil
+                cancelPendingSongRecordingStart()
             }
     }
 
@@ -220,7 +229,6 @@ struct PracticeView: View {
             }
         }
         .onChange(of: viewModel.selectedSong) { oldValue, newValue in
-            viewModel.handleSelectedSongChange(from: oldValue, to: newValue)
             storedSelectedSongID = newValue?.id ?? ""
             if oldValue?.id != newValue?.id {
                 playCallAndResponseReferenceIfNeeded()
@@ -339,13 +347,15 @@ struct PracticeView: View {
             titleVisibility: .visible
         ) {
             Button("Remove Audio", role: .destructive) {
+                defer { pendingRemoveAudioID = nil }
+                guard let id = pendingRemoveAudioID else { return }
                 do {
-                    try viewModel.removeSelectedFreestyleAudio()
+                    try viewModel.removeFreestyleAudio(id: id)
                 } catch {
                     errorAlertMessage = "Could not remove background audio: \(error.localizedDescription)"
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { pendingRemoveAudioID = nil }
         } message: {
             Text("This keeps the note targets for practice, but deletes the saved playback audio.")
         }
@@ -442,6 +452,8 @@ struct PracticeView: View {
     }
 
     private func presentSheet(_ sheet: ActiveSheet) {
+        musicLibraryRequestID = nil
+        guard pendingPostDismissAction == nil else { return }
         if activeSheet == nil {
             activeSheet = sheet
         } else if activeSheet != sheet {
@@ -834,7 +846,7 @@ struct PracticeView: View {
 
                         if fullAccessStore.product == nil {
                             Button(fullAccessStore.isLoadingProduct ? "Loading Purchase…" : "Retry Purchase Loading") {
-                                Task { await fullAccessStore.loadProduct() }
+                                Task { await fullAccessStore.loadProduct(clearActionError: true) }
                             }
                             .frame(minHeight: 44)
                             .disabled(fullAccessStore.isBusy || fullAccessStore.isLoadingProduct)
@@ -843,7 +855,7 @@ struct PracticeView: View {
                         if fullAccessStore.isBusy || fullAccessStore.isLoadingProduct {
                             ProgressView().tint(AppColors.cyanAccent)
                         }
-                        if let error = fullAccessStore.errorMessage {
+                        if let error = fullAccessStore.errorMessage ?? fullAccessStore.productErrorMessage {
                             Text(error)
                                 .font(AppTypography.caption)
                                 .foregroundStyle(AppColors.textSecondary)
@@ -917,52 +929,33 @@ struct PracticeView: View {
     }
 
     private func requestMicPermissionFromOnboarding() {
-        viewModel.audioService.requestPermission { granted in
-            guard granted else {
-                permissionAlertMessage = "Microphone access is required to detect notes. Enable it in Settings."
-                return
-            }
-
-            Task { @MainActor in
-                do {
-                    try await viewModel.audioService.start()
-                    hasSeenOnboarding = true
-                    showOnboarding = false
-                    playCallAndResponseReferenceIfNeeded()
-                } catch {
-                    errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
-                }
-            }
+        ensureAudioReady(
+            permissionMessage: "Microphone access is required to detect notes. Enable it in Settings.",
+            isStillRelevant: { showOnboarding }
+        ) {
+            hasSeenOnboarding = true
+            showOnboarding = false
+            playCallAndResponseReferenceIfNeeded()
         }
     }
 
     private func finishOnboardingWithoutMicrophone() {
+        cancelMicrophoneStart()
         hasSeenOnboarding = true
         showOnboarding = false
     }
 
     private func handleAudioToggle(triggerCallAndResponse: Bool = false) {
-        if viewModel.isAudioRunning {
+        if viewModel.isAudioRunning || microphoneRequestID != nil {
+            cancelMicrophoneStart()
             callAndResponseTask?.cancel()
             viewModel.stopCurrentReferenceNote()
             viewModel.audioService.stop()
             return
         }
 
-        viewModel.audioService.requestPermission { granted in
-            guard granted else {
-                permissionAlertMessage = "Microphone access is required to start listening. Enable it in Settings."
-                return
-            }
-
-            Task { @MainActor in
-                do {
-                    try await viewModel.audioService.start()
-                    if triggerCallAndResponse { playCallAndResponseReferenceIfNeeded() }
-                } catch {
-                    errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
-                }
-            }
+        ensureAudioReady(permissionMessage: "Microphone access is required to start listening. Enable it in Settings.") {
+            if triggerCallAndResponse { playCallAndResponseReferenceIfNeeded() }
         }
     }
 
@@ -971,6 +964,8 @@ struct PracticeView: View {
     }
 
     private func handleFreestyleModeToggle() {
+        cancelMicrophoneStart()
+        callAndResponseTask?.cancel()
         if viewModel.isFreestyleMode {
             if viewModel.isFreestyleRecording {
                 do {
@@ -997,7 +992,10 @@ struct PracticeView: View {
             return
         }
 
-        ensureAudioReady(permissionMessage: "Microphone access is required to record freestyle sessions. Enable it in Settings.") {
+        ensureAudioReady(
+            permissionMessage: "Microphone access is required to record freestyle sessions. Enable it in Settings.",
+            isStillRelevant: { viewModel.isFreestyleMode }
+        ) {
             do {
                 try await viewModel.startFreestyleRecording()
             } catch is CancellationError {
@@ -1009,10 +1007,15 @@ struct PracticeView: View {
     }
 
     private func requestMusicLibraryAccess() {
-        guard !viewModel.requiresImportUnlock else { return }
+        guard !viewModel.requiresImportUnlock, scenePhase != .background else { return }
+        let requestID = UUID()
+        musicLibraryRequestID = requestID
         MPMediaLibrary.requestAuthorization { status in
             DispatchQueue.main.async {
-                guard !viewModel.requiresImportUnlock else { return }
+                guard musicLibraryRequestID == requestID else { return }
+                musicLibraryRequestID = nil
+                guard !viewModel.requiresImportUnlock, scenePhase != .background,
+                      activeSheet == nil, pendingPostDismissAction == nil else { return }
                 if status == .authorized {
                     presentSheet(.musicLibraryPicker)
                 } else {
@@ -1050,12 +1053,14 @@ struct PracticeView: View {
                 return
             }
             guard scenePhase == .active,
+                  !Task.isCancelled,
                   reviewPromptedVersion != version,
                   activeSheet == nil,
                   !showOnboarding,
                   !viewModel.requiresImportUnlock,
                   !viewModel.isImportingSong,
                   !viewModel.isFreestyleRecording,
+                  !viewModel.isRecordingSong,
                   !showRecoveryAlert,
                   isStillRelevant() else { return }
             reviewPromptedVersion = version
@@ -1082,35 +1087,36 @@ struct PracticeView: View {
             return
         }
 
-        isStartingSongRecording = true
+        guard scenePhase != .background else { return }
+        let requestID = UUID()
+        songRecordingRequestID = requestID
         viewModel.audioService.requestPermission { granted in
-            guard activeSheet == .songRecorder else {
-                isStartingSongRecording = false
+            guard songRecordingRequestID == requestID else { return }
+            guard activeSheet == .songRecorder, scenePhase != .background else {
+                songRecordingRequestID = nil
                 return
             }
             guard granted else {
-                isStartingSongRecording = false
+                songRecordingRequestID = nil
                 permissionAlertMessage = "Microphone access is required to record a playing song. Enable it in Settings."
                 return
             }
             songRecordingStartTask = Task { @MainActor in
                 defer {
-                    isStartingSongRecording = false
-                    songRecordingStartTask = nil
+                    if songRecordingRequestID == requestID {
+                        songRecordingRequestID = nil
+                        songRecordingStartTask = nil
+                    }
                 }
                 do {
                     try Task.checkCancellation()
+                    guard songRecordingRequestID == requestID, activeSheet == .songRecorder,
+                          scenePhase != .background else { return }
                     try await viewModel.startSongRecording(title: recordedSongTitle)
-                    try Task.checkCancellation()
-                    guard activeSheet == .songRecorder else {
-                        viewModel.cancelSongRecording()
-                        return
-                    }
                 } catch is CancellationError {
-                    if viewModel.isRecordingSong {
-                        viewModel.cancelSongRecording()
-                    }
+                    return
                 } catch {
+                    guard songRecordingRequestID == requestID else { return }
                     errorAlertMessage = "Could not start song recording: \(error.localizedDescription)"
                 }
             }
@@ -1118,9 +1124,9 @@ struct PracticeView: View {
     }
 
     private func cancelPendingSongRecordingStart() {
+        songRecordingRequestID = nil
         songRecordingStartTask?.cancel()
         songRecordingStartTask = nil
-        isStartingSongRecording = false
     }
 
     private func handleFreestylePlaybackToggle() {
@@ -1199,39 +1205,75 @@ struct PracticeView: View {
     }
 
     private func handleRemoveFreestyleAudio() {
-        guard viewModel.selectedSongIsFreestyle else { return }
+        guard let id = viewModel.selectedRecording?.id else { return }
+        pendingRemoveAudioID = id
         showRemoveAudioConfirm = true
     }
 
     private func ensureAudioReady(
         permissionMessage: String,
+        isStillRelevant: @escaping @MainActor () -> Bool = { true },
         onReady: @escaping @MainActor () async -> Void
     ) {
-        if viewModel.isAudioRunning {
-            Task { @MainActor in await onReady() }
-            return
-        }
+        guard scenePhase != .background, microphoneRequestID == nil, isStillRelevant() else { return }
+        let requestID = UUID()
+        microphoneRequestID = requestID
 
-        viewModel.audioService.requestPermission { granted in
+        let resume: @MainActor @Sendable (Bool) -> Void = { granted in
+            guard microphoneRequestID == requestID else { return }
+            guard scenePhase != .background, isStillRelevant() else {
+                microphoneRequestID = nil
+                return
+            }
             guard granted else {
+                microphoneRequestID = nil
                 permissionAlertMessage = permissionMessage
                 return
             }
 
-            Task { @MainActor in
+            let previousStartTask = microphoneStartTask
+            microphoneStartTask = Task { @MainActor in
+                defer {
+                    if microphoneRequestID == requestID {
+                        microphoneRequestID = nil
+                        microphoneStartTask = nil
+                    }
+                }
                 do {
+                    if let previousStartTask {
+                        await previousStartTask.value
+                    }
+                    try Task.checkCancellation()
+                    guard microphoneRequestID == requestID, scenePhase != .background,
+                          isStillRelevant() else { return }
                     try await viewModel.audioService.start()
+                    guard microphoneRequestID == requestID, !Task.isCancelled,
+                          scenePhase != .background, isStillRelevant() else { return }
                     await onReady()
+                } catch is CancellationError {
+                    return
                 } catch {
+                    guard microphoneRequestID == requestID else { return }
                     errorAlertMessage = "Could not start audio input: \(error.localizedDescription)"
                 }
             }
         }
+        if viewModel.isAudioRunning {
+            resume(true)
+        } else {
+            viewModel.audioService.requestPermission(completion: resume)
+        }
+    }
+
+    private func cancelMicrophoneStart() {
+        microphoneRequestID = nil
+        microphoneStartTask?.cancel()
     }
 
     private func autoCalibrateSensitivity() {
         ensureAudioReady(
-            permissionMessage: "Microphone access is required to calibrate sensitivity. Enable it in Settings."
+            permissionMessage: "Microphone access is required to calibrate sensitivity. Enable it in Settings.",
+            isStillRelevant: { activeSheet == .setup }
         ) {
             viewModel.startSensitivityCalibration()
         }

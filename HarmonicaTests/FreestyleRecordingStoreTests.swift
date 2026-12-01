@@ -240,6 +240,112 @@ final class FreestyleRecordingStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: audioURL.path))
     }
 
+    func testImportCleanupReconcilesAbandonedAndCommittedAudio() throws {
+        let abandonedName = "\(UUID().uuidString).caf"
+        let savedID = UUID()
+        let savedName = "\(savedID.uuidString).caf"
+        let markerDirectory = storeDirectory.appendingPathComponent("PendingAudioImports")
+        try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
+        for name in [abandonedName, savedName] {
+            try createAudioFile(named: name)
+            try Data().write(to: markerDirectory.appendingPathComponent(name))
+        }
+        try store.save(makeRecording(id: savedID, audioFileName: savedName))
+        let activeURL = try store.prepareImportedAudio(id: UUID(), fileExtension: "caf")
+        try createAudioFile(named: activeURL.lastPathComponent)
+        defer { store.finishImportedAudio(at: activeURL) }
+
+        let reopened = FreestyleRecordingStore(documentsDirectoryURL: storeDirectory)
+        XCTAssertEqual(reopened.loadAll().map(\.id), [savedID])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.audioURL(forFileName: abandonedName).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.audioURL(forFileName: savedName).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeURL.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: markerDirectory.path), [activeURL.lastPathComponent])
+
+        store.finishImportedAudio(at: activeURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: activeURL.path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: markerDirectory.path).isEmpty)
+    }
+
+    func testLegacyArrayMigratesAndLifetimeImportCountSurvivesDeletion() throws {
+        let legacy = makeRecording(audioFileName: nil, source: .importedSong)
+        let indexURL = storeDirectory.appendingPathComponent("freestyle_recordings_index.json")
+        try FileManager.default.createDirectory(at: storeDirectory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([legacy]).write(to: indexURL)
+
+        XCTAssertEqual(try store.successfulImportCount(), 1)
+        let next = makeRecording(audioFileName: nil, source: .linkedSong)
+        XCTAssertEqual(try store.save(next, importCountFloor: 5), 6)
+        XCTAssertEqual(try store.save(next), 6)
+        try store.delete(id: next.id)
+
+        let reopened = FreestyleRecordingStore(documentsDirectoryURL: storeDirectory)
+        XCTAssertEqual(try reopened.successfulImportCount(), 6)
+        XCTAssertEqual(try reopened.loadAllStrict().map(\.id), [legacy.id])
+    }
+
+    func testDeletingSavedRecordingAlsoClearsLeftoverRecoveryManifest() throws {
+        let id = UUID()
+        let recording = makeRecording(id: id, audioFileName: nil, source: .recordedSong)
+        try store.save(recording)
+        try store.savePendingTake(RecoverableSongTake(
+            id: id, title: recording.title, createdAt: recording.createdAt, audioFileName: "\(id.uuidString).m4a",
+            key: recording.key, layoutRawValue: recording.layoutRawValue, isFreestyle: false,
+            capturedNotes: recording.notes
+        ))
+
+        try store.delete(id: id)
+
+        XCTAssertTrue(store.loadPendingTakes().isEmpty)
+        XCTAssertEqual(try store.successfulImportCount(), 1)
+    }
+
+    func testUncommittedNotesOnlyRemovalMarkerPreservesPendingAudio() throws {
+        let id = UUID()
+        let audioFileName = "\(id.uuidString).m4a"
+        let audioURL = store.audioURL(forFileName: audioFileName)
+        let notes = [HarmonicaNoteEvent(note: "C5", duration: 0.5, hole: "4B")]
+        let take = RecoverableSongTake(
+            id: id,
+            title: "Uncommitted Take",
+            createdAt: Date(),
+            audioFileName: audioFileName,
+            key: "C",
+            layoutRawValue: HarmonicaLayout.diatonicC.rawValue,
+            isFreestyle: true,
+            capturedNotes: notes
+        )
+        try createAudioFile(named: audioFileName)
+        try store.savePendingTake(take)
+
+        // Simulate a crash after writing the removal marker but before the index commit.
+        let markerDirectory = storeDirectory.appendingPathComponent("PendingAudioRemovals", isDirectory: true)
+        try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
+        let markerURL = markerDirectory.appendingPathComponent(id.uuidString)
+        let payload = #"{"fileName":"\#(audioFileName)","requiredCommittedRecordingID":"\#(id.uuidString)"}"#
+        try Data(payload.utf8).write(to: markerURL)
+
+        let reopened = FreestyleRecordingStore(documentsDirectoryURL: storeDirectory)
+        XCTAssertTrue(reopened.loadAll().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+        XCTAssertEqual(reopened.loadPendingTakes().map(\.id), [id])
+
+        // Once the notes-only row actually commits, deferred cleanup should delete the audio.
+        let failingFM = AudioRemovalFailingFileManager()
+        failingFM.blockedURL = audioURL
+        let failingStore = FreestyleRecordingStore(fileManager: failingFM, documentsDirectoryURL: storeDirectory)
+        let notesOnly = makeRecording(id: id, title: take.title, audioFileName: nil, notes: notes)
+        try failingStore.save(notesOnly, discardingAudioFrom: take)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+
+        let afterCommit = FreestyleRecordingStore(documentsDirectoryURL: storeDirectory)
+        XCTAssertEqual(afterCommit.loadAll().map(\.id), [id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audioURL.path))
+    }
+
     private func makeRecording(
         id: UUID = UUID(),
         title: String = "Session",
@@ -248,7 +354,8 @@ final class FreestyleRecordingStoreTests: XCTestCase {
         layoutRawValue: String = HarmonicaLayout.diatonicC.rawValue,
         audioFileName: String? = "clip.m4a",
         notes: [HarmonicaNoteEvent] = [HarmonicaNoteEvent(note: "C5", duration: 0.5, hole: "4B")],
-        duration: TimeInterval = 2
+        duration: TimeInterval = 2,
+        source: RecordingSource = .freestyle
     ) -> FreestyleRecording {
         FreestyleRecording(
             id: id,
@@ -258,7 +365,8 @@ final class FreestyleRecordingStoreTests: XCTestCase {
             layoutRawValue: layoutRawValue,
             audioFileName: audioFileName,
             notes: notes,
-            duration: duration
+            duration: duration,
+            source: source
         )
     }
 

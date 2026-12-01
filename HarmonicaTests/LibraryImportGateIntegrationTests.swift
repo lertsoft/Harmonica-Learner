@@ -69,6 +69,44 @@ final class LibraryImportGateIntegrationTests: XCTestCase {
         XCTAssertEqual(store.loadAll().count, 5)
     }
 
+    @MainActor
+    func testTwoRunningImportsCannotBothUseTheLastFreeSlot() async throws {
+        let suite = "SharedImportGate.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = try makeToneFile()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: source)
+        }
+        defaults.set(4, forKey: LibraryImportAllowance.storageKey)
+        let store = FreestyleRecordingStore(documentsDirectoryURL: directory)
+        let allowance = LibraryImportAllowance(defaults: defaults)
+        let first = PracticeViewModel(recordingStore: store, libraryImportAllowance: allowance, enableAudioBindings: false)
+        let second = PracticeViewModel(recordingStore: store, libraryImportAllowance: allowance, enableAudioBindings: false)
+        let firstFinished = expectation(description: "First import settled")
+        let secondFinished = expectation(description: "Second import settled")
+        let firstObservation = first.$isImportingSong.dropFirst().filter { !$0 }.first().sink { _ in firstFinished.fulfill() }
+        let secondObservation = second.$isImportingSong.dropFirst().filter { !$0 }.first().sink { _ in secondFinished.fulfill() }
+        defer {
+            firstObservation.cancel()
+            secondObservation.cancel()
+        }
+
+        first.importSong(from: source)
+        second.importSong(from: source)
+        XCTAssertTrue(first.isImportingSong)
+        XCTAssertTrue(second.isImportingSong)
+        await fulfillment(of: [firstFinished, secondFinished], timeout: 10)
+
+        XCTAssertEqual(try store.successfulImportCount(), 5)
+        XCTAssertEqual(store.loadAll().count, 1)
+        XCTAssertNotEqual(first.requiresImportUnlock, second.requiresImportUnlock)
+        let audioDirectory = store.audioURL(forFileName: "unused").deletingLastPathComponent()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: audioDirectory.path).count, 1)
+    }
+
     private func makeToneFile() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("library-gate-\(UUID().uuidString).caf")
         let sampleRate = 44_100.0

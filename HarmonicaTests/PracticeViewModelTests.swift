@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Harmonica
 
@@ -114,16 +115,28 @@ final class PracticeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.matchState, .idle)
     }
 
-    func testHandleSelectedSongChangeIsNoOpWhenSongIDUnchanged() {
+    func testSelectingSameSongPreservesProgress() throws {
         let viewModel = makeViewModelWithSong(["A4", "B4"])
-        let song = viewModel.selectedSong
+        let song = try XCTUnwrap(viewModel.selectedSong)
 
         viewModel.currentNoteIndex = 1
         viewModel.matchState = .hit
-        viewModel.handleSelectedSongChange(from: song, to: song)
+        try viewModel.selectSongForGuidedPractice(song)
 
         XCTAssertEqual(viewModel.currentNoteIndex, 1)
         XCTAssertEqual(viewModel.matchState, .hit)
+    }
+
+    func testSwitchingToShorterSongResetsProgressAtSelection() throws {
+        let viewModel = makeViewModelWithSong(Array(repeating: "A4", count: 12))
+        viewModel.currentNoteIndex = 10
+        let shortSong = makeSong(title: "Short", notes: ["C5"])
+
+        try viewModel.selectSongForGuidedPractice(shortSong)
+
+        XCTAssertEqual(viewModel.selectedSong, shortSong)
+        XCTAssertEqual(viewModel.currentNoteIndex, 0)
+        XCTAssertEqual(viewModel.currentTargetNote, "C5")
     }
 
     func testRepeatedIdenticalNotesRequireRearticulation() {
@@ -176,7 +189,7 @@ final class PracticeViewModelTests: XCTestCase {
         try store.save(second)
 
         let viewModel = PracticeViewModel(recordingStore: store, enableAudioBindings: false)
-        viewModel.selectedSong = viewModel.songs.first { $0.id == first.asSong.id }
+        try viewModel.selectSongForGuidedPractice(first.asSong)
         viewModel.currentNoteIndex = 0
         viewModel.enterFreestyleMode()
 
@@ -216,7 +229,7 @@ final class PracticeViewModelTests: XCTestCase {
         for take in [first, second] {
             let audioURL = store.audioURL(forFileName: take.audioFileName)
             try FileManager.default.createDirectory(at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("audio".utf8).write(to: audioURL)
+            try writeAudioFixture(to: audioURL)
             try store.savePendingTake(take)
         }
 
@@ -282,11 +295,63 @@ final class PracticeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.successfulSongImports, 0)
     }
 
+    func testCorruptRecoveredAudioRequiresNotesToSave() throws {
+        let id = UUID()
+        let audioFileName = "\(id.uuidString).m4a"
+        let audioURL = store.audioURL(forFileName: audioFileName)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "RecoveredAudio.\(id.uuidString)"))
+        defer { defaults.removePersistentDomain(forName: "RecoveredAudio.\(id.uuidString)") }
+        var take = RecoverableSongTake(
+            id: id, title: "Corrupt audio", createdAt: Date(), audioFileName: audioFileName,
+            key: "C", layoutRawValue: HarmonicaLayout.diatonicC.rawValue, isFreestyle: false
+        )
+        try FileManager.default.createDirectory(at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("invalid container".utf8).write(to: audioURL)
+        try store.savePendingTake(take)
+
+        let allowance = LibraryImportAllowance(defaults: defaults)
+        let model = PracticeViewModel(recordingStore: store, libraryImportAllowance: allowance, enableAudioBindings: false)
+        model.saveRecoverableSongTake(id: id)
+        XCTAssertTrue(try store.loadAllStrict().isEmpty)
+        XCTAssertEqual(model.recoverableSongTake?.id, id)
+        XCTAssertEqual(model.successfulSongImports, 0)
+
+        take.capturedNotes = [HarmonicaNoteEvent(note: "C5", duration: 0.5, hole: "4B")]
+        try store.savePendingTake(take)
+        let reopened = PracticeViewModel(recordingStore: store, libraryImportAllowance: allowance, enableAudioBindings: false)
+        reopened.saveRecoverableSongTake(id: id)
+        let saved = try XCTUnwrap(store.loadAll().first)
+        XCTAssertNil(saved.audioFileName)
+        XCTAssertEqual(saved.notes, take.capturedNotes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audioURL.path))
+        XCTAssertTrue(store.loadPendingTakes().isEmpty)
+        XCTAssertEqual(reopened.successfulSongImports, 1)
+        XCTAssertEqual(
+            reopened.noticeMessage,
+            "Saved captured notes to your practice library. The original audio could not be opened and was discarded."
+        )
+    }
+
+    private func writeAudioFixture(to url: URL) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_410))
+        buffer.frameLength = buffer.frameCapacity
+        let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+        for frame in 0..<Int(buffer.frameLength) { channel[frame] = 0 }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: 1
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
+    }
+
     private func makeViewModelWithSong(_ notes: [String]) -> PracticeViewModel {
         let viewModel = PracticeViewModel(recordingStore: store, enableAudioBindings: false)
         let song = makeSong(title: "Test Song", notes: notes)
         viewModel.songs = [song]
-        viewModel.selectedSong = song
+        viewModel.restoreSavedSongSelection(song)
         return viewModel
     }
 

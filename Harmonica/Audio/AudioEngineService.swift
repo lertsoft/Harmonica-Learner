@@ -43,6 +43,7 @@ final class AudioEngineService: NSObject, ObservableObject {
     @Published private(set) var isPlayingFreestyleAudio: Bool = false
 
     var onAudioInterruption: (@MainActor () -> Void)?
+    var onRecorderEnded: (@MainActor () -> Void)?
 
     private lazy var engine: AudioEngine = {
         let engine = AudioEngine()
@@ -57,6 +58,7 @@ final class AudioEngineService: NSObject, ObservableObject {
     private var lastUpdateTime: TimeInterval = 0
     private var graphConfigured = false
     private var isStarting = false
+    private var startReleaseWaiters: [CheckedContinuation<Void, Never>] = []
     private var inputRequestID = UUID()
     private var sourcePlaybackRequestID = UUID()
 
@@ -89,9 +91,21 @@ final class AudioEngineService: NSObject, ObservableObject {
 
     @MainActor
     func start() async throws {
-        guard !isRunning, !isStarting else { return }
+        while isStarting {
+            try Task.checkCancellation()
+            await withCheckedContinuation { continuation in
+                startReleaseWaiters.append(continuation)
+            }
+        }
+        try Task.checkCancellation()
+        guard !isRunning else { return }
         isStarting = true
-        defer { isStarting = false }
+        defer {
+            isStarting = false
+            let waiters = startReleaseWaiters
+            startReleaseWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
         let requestID = inputRequestID
 
         try await configureAudioSession()
@@ -113,25 +127,26 @@ final class AudioEngineService: NSObject, ObservableObject {
             mixer.outputFormat = outputFormat
             engine.output = mixer
 
-            tracker = PitchTap(input) { [weak self] pitches, amplitudes in
-                let now = Date().timeIntervalSinceReferenceDate
-                let frequency = Double(pitches.first ?? 0)
-                let amplitude = Double(amplitudes.first ?? 0)
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRunning,
-                          now - self.lastUpdateTime >= self.updateInterval else { return }
-                    self.lastUpdateTime = now
-                    self.pitchSample = PitchSample(frequency: frequency, amplitude: amplitude)
-                }
-            }
-
             logAudioFormats(input: input)
             graphConfigured = true
         }
 
+        guard let input = engine.input else { throw AudioEngineServiceError.noInputNode }
         if !engine.avEngine.isRunning {
             try engine.start()
         }
+        tracker = PitchTap(input) { [weak self] pitches, amplitudes in
+            let now = Date().timeIntervalSinceReferenceDate
+            let frequency = Double(pitches.first ?? 0)
+            let amplitude = Double(amplitudes.first ?? 0)
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.inputRequestID == requestID,
+                      now - self.lastUpdateTime >= self.updateInterval else { return }
+                self.lastUpdateTime = now
+                self.pitchSample = PitchSample(frequency: frequency, amplitude: amplitude)
+            }
+        }
+        lastUpdateTime = 0
         tracker?.start()
         isRunning = true
     }
@@ -143,6 +158,7 @@ final class AudioEngineService: NSObject, ObservableObject {
             return
         }
         tracker?.stop()
+        tracker = nil
         engine.stop()
         isRunning = false
         pitchSample = .silence
@@ -173,6 +189,7 @@ final class AudioEngineService: NSObject, ObservableObject {
         ]
 
         let recorder = try AVAudioRecorder(url: url, settings: settings)
+        recorder.delegate = self
         recorder.prepareToRecord()
 
         guard recorder.record() else {
@@ -186,6 +203,7 @@ final class AudioEngineService: NSObject, ObservableObject {
 
     func stopFreestyleRecording() {
         guard let recorder = freestyleRecorder else { return }
+        recorder.delegate = nil
         lastFreestyleRecordingDuration = finishRecording(recorder)
         freestyleRecorder = nil
         isRecordingFreestyle = false
@@ -216,6 +234,7 @@ final class AudioEngineService: NSObject, ObservableObject {
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
         let recorder = try AVAudioRecorder(url: url, settings: settings)
+        recorder.delegate = self
         recorder.prepareToRecord()
         guard recorder.record() else {
             throw AudioEngineServiceError.unableToStartSongRecording
@@ -227,6 +246,7 @@ final class AudioEngineService: NSObject, ObservableObject {
 
     func stopSongRecording() {
         guard let recorder = songRecorder else { return }
+        recorder.delegate = nil
         lastSongRecordingDuration = finishRecording(recorder)
         songRecorder = nil
         isRecordingSong = false
@@ -347,6 +367,24 @@ final class AudioEngineService: NSObject, ObservableObject {
         let outputNodeOutput = engine.avEngine.outputNode.outputFormat(forBus: 0)
         print("AudioSession sampleRate=\(session.sampleRate) trackerSampleRate=\(input.avAudioNode.outputFormat(forBus: 0).sampleRate) inputChannels=\(inputFormat.channelCount) inputInterleaved=\(inputFormat.isInterleaved) outputChannels=\(outputFormat?.channelCount ?? 0) outputInterleaved=\(outputFormat?.isInterleaved ?? false)")
         print("OutputNode inputChannels=\(outputNodeInput.channelCount) inputInterleaved=\(outputNodeInput.isInterleaved) outputChannels=\(outputNodeOutput.channelCount) outputInterleaved=\(outputNodeOutput.isInterleaved)")
+    }
+}
+
+extension AudioEngineService: AVAudioRecorderDelegate {
+    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        handleRecorderEnded(recorder)
+    }
+
+    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        handleRecorderEnded(recorder)
+    }
+
+    private nonisolated func handleRecorderEnded(_ recorder: AVAudioRecorder) {
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.freestyleRecorder === recorder || self.songRecorder === recorder else { return }
+            self.onRecorderEnded?()
+        }
     }
 }
 

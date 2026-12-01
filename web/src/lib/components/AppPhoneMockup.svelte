@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from "svelte";
 	import { resolve } from "$app/paths";
 	import {
 		playHarmonicaSound,
@@ -28,6 +29,10 @@
 
 	let isPlaying = $state(false);
 	let isListening = $state(true);
+	let playbackTimer: ReturnType<typeof setTimeout> | undefined;
+	let stopPreviewTone: (() => void) | undefined;
+
+	onDestroy(stopStepSound);
 
 	// Guided mode state
 	const guidedSequence = [
@@ -109,11 +114,22 @@
 	function playCurrentStepSound() {
 		const target = HARMONICA_C_MAP[currentStep.hole];
 		const noteData = currentStep.dir === "blow" ? target.blow : target.draw;
+		clearTimeout(playbackTimer);
 		isPlaying = true;
-		playHarmonicaSound(noteData.freq, 0.7);
-		setTimeout(() => {
+		stopPreviewTone = playHarmonicaSound(noteData.freq, 0.7);
+		playbackTimer = setTimeout(() => {
 			isPlaying = false;
+			stopPreviewTone = undefined;
+			playbackTimer = undefined;
 		}, 700);
+	}
+
+	function stopStepSound() {
+		clearTimeout(playbackTimer);
+		playbackTimer = undefined;
+		stopPreviewTone?.();
+		stopPreviewTone = undefined;
+		isPlaying = false;
 	}
 
 	function nextStep() {
@@ -129,7 +145,7 @@
 
 	function togglePractice() {
 		if (isPlaying) {
-			isPlaying = false;
+			stopStepSound();
 		} else {
 			playCurrentStepSound();
 		}
